@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Prompt Forge</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-icon">&#9874;</span>
+    <div>
+      <h1>Prompt Forge</h1>
+      <span class="brand-sub">3-stage system prompt improvement</span>
+    </div>
+  </div>
+
+  <div class="server-status" id="serverStatus" title="">
+    <span class="dot"></span>
+    <span class="server-text">connecting&hellip;</span>
+  </div>
+
+  <div class="iter-badge" id="iterBadge">Iteration 1</div>
+  <div class="status-chip" id="cycleStatus">IDLE</div>
+  <span class="save-indicator" id="saveIndicator"></span>
+
+  <div class="top-actions">
+    <button class="btn primary" id="btnRun">&#9654; Run</button>
+    <button class="btn danger" id="btnStop" disabled>&#9632; Stop</button>
+    <button class="btn accent" id="btnContinue" disabled>Continue &rarr;</button>
+    <button class="btn ghost" id="btnReset"
+            title="Clear pipeline state: comment, report, changelog, iteration counter">
+      &#10226; Reset</button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ======================= SETTINGS ======================= -->
+  <aside class="col settings">
+
+    <section class="card">
+      <h2 class="card-title">Connection</h2>
+      <p class="hint">LLM router (OpenAI-compatible). Saved to <code>secrets.json</code> (gitignored):</p>
+      <label>Endpoint
+        <input type="text" id="cfgEndpoint" placeholder="http://127.0.0.1:9931" spellcheck="false" />
+      </label>
+      <label>API key
+        <span class="hint inline">(optional; stored only in <code>secrets.json</code>)</span>
+        <div class="file-row">
+          <input type="password" id="cfgApiKey" placeholder="api key (empty = none)" spellcheck="false" autocomplete="off" />
+          <button class="btn small" id="btnToggleKey" type="button">Show</button>
+        </div>
+      </label>
+      <div class="row">
+        <button class="btn small" id="btnModels">Refresh models</button>
+        <span class="hint" id="modelsHint"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Model slots</h2>
+      <div id="slotContainer"></div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Cycle</h2>
+
+      <label>Mode
+        <select id="cfgMode"></select>
+      </label>
+      <p class="hint" id="modeHint"></p>
+
+      <label>Seed
+        <span class="hint inline">(empty = random; the same seed is used for OLD and NEW runs)</span>
+        <input type="text" id="cfgSeed" placeholder="e.g. 42" spellcheck="false" />
+      </label>
+
+      <label>Response language
+        <select id="cfgResponseLanguage">
+          <option value="russian">Русский</option>
+          <option value="english">English</option>
+        </select>
+      </label>
+
+      <label class="checkline">
+        <input type="checkbox" id="cfgAnalyzeReasoning" />
+        Analyze generator reasoning traces in Stage 3
+      </label>
+
+      <label>Target system prompt
+        <span class="hint inline">.txt file with the current system prompt</span>
+        <div class="file-row">
+          <input type="text" id="targetPath" placeholder="path to .txt (optional)" spellcheck="false" />
+          <button class="btn small" id="btnLoadPath">Load</button>
+          <button class="btn small" id="btnPickFile">Browse&hellip;</button>
+          <input type="file" id="filePicker" accept=".txt,.md,text/plain" hidden />
+        </div>
+      </label>
+      <p class="hint" id="targetInfo">no prompt loaded</p>
+      <details class="prompt-viewer">
+        <summary>View loaded prompt</summary>
+        <pre id="targetPreview" class="pre-wrap">—</pre>
+      </details>
+
+      <label>Test case
+        <textarea id="cfgTestCase" rows="5"
+                  placeholder="Input text for the target system. The same text and seed are fed to the OLD and NEW prompt runs."></textarea>
+      </label>
+
+      <label>User comment
+        <span class="hint inline">(optional — used once per cycle, then cleared automatically)</span>
+        <textarea id="cfgComment" rows="3"
+                  placeholder="What to fix / optimize / restructure (one-shot)"></textarea>
+      </label>
+    </section>
+
+  </aside>
+  <!-- ======================= CYCLE ======================= -->
+  <section class="col main">
+
+    <div class="error-banner" id="errorBanner" hidden></div>
+    <div class="audit-note" id="auditNote" hidden>
+      <b>AUDIT mode:</b> only Stage 1 runs (analysis &amp; recommendations).
+      Stages 2&ndash;3 are skipped.
+    </div>
+
+    <!-- Stage 1 -->
+    <article class="stage-card" id="card-stage1">
+      <header class="stage-head">
+        <span class="stage-num">1</span>
+        <div class="stage-titles">
+          <h3>Stage 1 &middot; Specialist Analysis</h3>
+          <span class="stage-sub">diagnosis + full revised prompt</span>
+        </div>
+        <span class="chip" id="chip-stage1">idle</span>
+        <span class="tok-counter" id="tok-stage1"></span>
+      </header>
+      <div class="stage-body">
+        <details class="thinking">
+          <summary id="thinksum-stage1">Thinking</summary>
+          <pre id="think-stage1" class="pre-wrap mono"></pre>
+        </details>
+        <details class="stage-answer" id="answer-stage1" open>
+          <summary>Answer</summary>
+          <div class="md scrollable" id="md-stage1"><span class="hint">Waiting for run&hellip;</span></div>
+        </details>
+      </div>
+    </article>
+
+    <!-- Stage 2 -->
+    <article class="stage-card" id="card-stage2">
+      <header class="stage-head">
+        <span class="stage-num">2</span>
+        <div class="stage-titles">
+          <h3>Stage 2 &middot; Audit &amp; Finalization</h3>
+          <span class="stage-sub">sentinel-delimited final prompt + change log</span>
+        </div>
+        <span class="chip" id="chip-stage2">idle</span>
+        <span class="tok-counter" id="tok-stage2"></span>
+      </header>
+      <div class="stage-body">
+        <div class="parse-line" id="parseLine" hidden></div>
+        <details class="thinking">
+          <summary id="thinksum-stage2">Thinking</summary>
+          <pre id="think-stage2" class="pre-wrap mono"></pre>
+        </details>
+        <div class="tabs" id="stage2Tabs">
+          <button class="tab active" data-tab="newprompt">New System Prompt</button>
+          <button class="tab" data-tab="changelog">Change Log</button>
+        </div>
+        <pre class="pre-wrap tabpane" id="tab-newprompt"></pre>
+        <pre class="pre-wrap tabpane" id="tab-changelog" hidden></pre>
+      </div>
+    </article>
+
+    <!-- Stage 3 -->
+    <article class="stage-card" id="card-stage3">
+      <header class="stage-head">
+        <span class="stage-num">3</span>
+        <div class="stage-titles">
+          <h3>Stage 3 &middot; Test Run &amp; Evaluation</h3>
+          <span class="stage-sub" id="sub-stage3">OLD vs NEW on the same test case, then evaluator report</span>
+        </div>
+        <span class="chip" id="chip-stage3">idle</span>
+        <span class="tok-counter" id="tok-stage3"></span>
+      </header>
+      <div class="stage-body">
+        <div class="plans">
+          <div class="plan">
+            <h4>OLD prompt output <span class="chip tiny" id="chip-plan_old">idle</span>
+              <span class="tok-counter" id="tok-plan_old"></span>
+              <span class="hint" id="seedHint"></span></h4>
+            <details class="thinking">
+              <summary>Thinking</summary>
+              <pre id="think-plan_old" class="pre-wrap mono"></pre>
+            </details>
+            <pre class="pre-wrap" id="out-plan_old"></pre>
+          </div>
+          <div class="plan">
+            <h4>NEW prompt output <span class="chip tiny" id="chip-plan_new">idle</span>
+              <span class="tok-counter" id="tok-plan_new"></span></h4>
+            <details class="thinking">
+              <summary>Thinking</summary>
+              <pre id="think-plan_new" class="pre-wrap mono"></pre>
+            </details>
+            <pre class="pre-wrap" id="out-plan_new"></pre>
+          </div>
+        </div>
+        <h4>Evaluation report</h4>
+        <details class="thinking">
+          <summary id="thinksum-stage3">Evaluator thinking</summary>
+          <pre id="think-stage3" class="pre-wrap mono"></pre>
+        </details>
+        <details class="stage-answer" id="answer-stage3" open>
+          <summary>Report</summary>
+          <div class="md scrollable" id="md-stage3"></div>
+        </details>
+      </div>
+    </article>
+
+    <div class="cycle-actions">
+      <button class="btn" id="btnSaveTarget" disabled>Save new prompt to target file</button>
+      <button class="btn" id="btnDownload" disabled>Download new prompt (.txt)</button>
+      <span class="hint">Artifacts are saved to iterations/iteration_NNN/ automatically.</span>
+    </div>
+  </section>
+
+  <!-- ======================= HISTORY ======================= -->
+  <aside class="col history">
+    <section class="card">
+      <h2 class="card-title">Iteration history</h2>
+      <div id="historyList"><p class="hint">No saved iterations yet.</p></div>
+    </section>
+  </aside>
+</main>
+
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js?v=3"></script>
+</body>
+</html>
+

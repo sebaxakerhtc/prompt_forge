@@ -1,0 +1,243 @@
+"""End-to-end test: full cycle + continue against the mock router.
+
+Self-contained: starts the mock router and the app itself (with the
+PROMPT_FORGE_ENDPOINT / PROMPT_FORGE_API_KEY env overrides pointed at the
+mock), runs the checks, stops both processes and restores config.json.
+
+Usage:  python scripts/e2e_test.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BASE = "http://127.0.0.1:8788"
+MOCK_PORT = 9932
+APP_PORT = 8788
+PASS = 0
+FAIL = 0
+
+ORIGINAL_CONFIG = None
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print(f"  ok   {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def req(method: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    r = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers={"Content-Type": "application/json"} if data else {},
+    )
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw
+
+
+def wait_http(url: str, timeout: float = 20.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.3)
+    return False
+
+
+def wait_done(timeout: float = 120.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        _, st = req("GET", "/api/state")
+        if st.get("status") in ("done", "error", "stopped"):
+            return st
+        time.sleep(0.3)
+    raise TimeoutError("cycle did not finish in time")
+
+
+def run_iteration_checks(st: dict) -> None:
+    check("stage1 done", st["stage1"]["status"] == "done"
+          and "Diagnosis" in st["stage1"]["content"])
+    check("stage1 reasoning captured",
+          st["stage1"]["reasoning"].startswith("Scanning"))
+    check("stage2 done", st["stage2"]["status"] == "done")
+    check("parse strict ok", st["parse_status"] == "ok", st["parse_status"])
+    check("new prompt parsed", "test planner V2" in st["new_prompt"],
+          repr(st["new_prompt"][:80]))
+    check("changelog parsed", "Clarified" in st["changelog"])
+    check("plan_old done", st["plan_old"]["status"] == "done"
+          and "Plan:" in st["plan_old"]["content"])
+    check("plan_new done", st["plan_new"]["status"] == "done"
+          and "Plan:" in st["plan_new"]["content"])
+    check("generator reasoning captured",
+          st["plan_old"]["reasoning"].startswith("Thinking about"))
+    check("stage3 done", st["stage3"]["status"] == "done"
+          and "ВЕРДИКТ" in st["stage3"]["content"])
+
+def main() -> int:
+    global ORIGINAL_CONFIG
+    config_path = ROOT / "config.json"
+    ORIGINAL_CONFIG = config_path.read_text(encoding="utf-8") \
+        if config_path.exists() else ""
+
+    env = dict(os.environ)
+    env["PROMPT_FORGE_ENDPOINT"] = f"http://127.0.0.1:{MOCK_PORT}"
+    env["PROMPT_FORGE_API_KEY"] = "test-key"
+
+    mock = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "mock_router.py"), str(MOCK_PORT)],
+        cwd=ROOT, env=env,
+    )
+    app = subprocess.Popen(
+        [sys.executable, str(ROOT / "app.py"), "--port", str(APP_PORT)],
+        cwd=ROOT, env=env,
+    )
+    try:
+        if not wait_http(BASE + "/api/state"):
+            print("  FAIL app did not start")
+            return 1
+        _, srv = req("GET", "/api/server")
+        deadline = time.time() + 10
+        while not srv.get("ok") and time.time() < deadline:
+            time.sleep(0.5)
+            _, srv = req("GET", "/api/server")
+        check("mock router reachable via env override",
+              srv.get("ok") and "mock-model" in srv.get("models", []),
+              str(srv.get("error", "")))
+
+        # ---- configure for the mock router (no endpoint/api_key: file-managed) ----
+        payload = {
+            "mode": "OPTIMIZE",
+            "seed": "7",
+            "test_case": "Plan a dinner for two guests.",
+            "comment": "make the output shape clearer",
+            "analyze_reasoning": True,
+            "response_language": "russian",
+            "improver": {"model": "mock-model", "max_tokens": 1024},
+            "writer": {"model": "mock-model", "max_tokens": 1024},
+            "generator": {"model": "mock-model", "max_tokens": 512},
+            "evaluator": {"model": "mock-model", "max_tokens": 1024},
+        }
+        status, cfg = req("POST", "/api/config", payload)
+        check("config saved", status == 200
+              and cfg["improver"]["model"] == "mock-model", str(status))
+        check("config exposes editable endpoint/api_key",
+              cfg.get("endpoint") == f"http://127.0.0.1:{MOCK_PORT}"
+              and cfg.get("api_key") == "test-key",
+              str({k: cfg.get(k) for k in ("endpoint", "api_key")}))
+        # config.json must never contain secrets
+        cfg_raw = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        cfg_obj = json.loads(cfg_raw) if cfg_raw.strip() else {}
+        check("config.json has no secrets",
+              "endpoint" not in cfg_obj and "api_key" not in cfg_obj,
+              str(sorted(cfg_obj)))
+
+        status, srv = req("GET", "/api/server")
+        check("model list from router",
+              srv.get("ok") and set(["mock-model", "Main", "Gemma4"])
+              <= set(srv.get("models", [])), str(srv.get("models", [])))
+
+        # ---- standard reasoning_efforts (static, no router contact) ----
+        status, efforts = req("GET", "/api/reasoning_efforts")
+        check("standard efforts: values", status == 200
+              and "default" in efforts.get("values", [])
+              and "xhigh" in efforts.get("values", [])
+              and efforts.get("default") == "default", str(efforts))
+
+        prompt_file = Path(tempfile.gettempdir()) / "pf_e2e_prompt.txt"
+        prompt_file.write_text(
+            "You are a test planner. Be vague.", encoding="utf-8")
+        status, st = req("POST", "/api/prompt/path", {"path": str(prompt_file)})
+        check("prompt loaded", "test planner" in st.get("current_prompt", ""),
+              str(status))
+
+        # ---- iteration 1 ----
+        status, _ = req("POST", "/api/cycle/start", {"action": "run"})
+        check("run accepted", status == 200, str(status))
+        st = wait_done()
+        check("iteration 1 done", st.get("status") == "done", st.get("error", ""))
+        run_iteration_checks(st)
+        check("iteration is 1", st["iteration"] == 1)
+
+        # ---- artifacts ----
+        _, hist = req("GET", "/api/history")
+        names = [i["name"] for i in hist["iterations"]]
+        check("iteration_001 saved", "iteration_001" in names, str(names))
+        item = next(i for i in hist["iterations"] if i["name"] == "iteration_001")
+        expected = ["changelog.md", "metadata.json", "new_prompt.txt",
+                    "plan_new.txt", "plan_old.txt", "plan_new_reasoning.txt",
+                    "plan_old_reasoning.txt", "report.md", "stage1_answer.md",
+                    "stage1_reasoning.txt", "stage2_answer.md"]
+        for f in expected:
+            check(f"artifact {f}", f in item["files"], str(item["files"]))
+        _, meta = req("GET", "/api/history/iteration_001/file/metadata.json")
+        meta_obj = json.loads(meta["content"])
+        check("meta seed = 7", meta_obj.get("seed") == "7")
+        check("meta analyze_reasoning",
+              meta_obj.get("analyze_reasoning") is True)
+        check("meta models", meta_obj["models"]["generator"] == "mock-model")
+
+        # ---- continue -> iteration 2 ----
+        status, _ = req("POST", "/api/cycle/start", {"action": "continue"})
+        check("continue accepted", status == 200, str(status))
+        st = wait_done()
+        check("iteration 2 done", st.get("status") == "done", st.get("error", ""))
+        check("iteration is 2", st["iteration"] == 2)
+        check("new prompt promoted to current",
+              "test planner V2" in st["current_prompt"])
+        check("report fed back to stage 1", "ВЕРДИКТ" in st["eval_report"])
+        check("changelog fed back to stage 1",
+              "Clarified" in st["prev_changelog"])
+        run_iteration_checks(st)
+        _, hist = req("GET", "/api/history")
+        names = [i["name"] for i in hist["iterations"]]
+        check("iteration_002 saved", "iteration_002" in names, str(names))
+    finally:
+        app.terminate()
+        mock.terminate()
+        try:
+            app.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            app.kill()
+        try:
+            mock.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            mock.kill()
+        # restore the user's config (the test overwrote the slots)
+        if ORIGINAL_CONFIG is not None:
+            config_path.write_text(ORIGINAL_CONFIG, encoding="utf-8")
+
+    print(f"\n{PASS} passed, {FAIL} failed")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
