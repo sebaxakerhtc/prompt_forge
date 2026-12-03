@@ -4,6 +4,59 @@ All notable changes to Prompt Forge. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.5.0] — 2026-12-03
+
+Automatic N-cycle looping with shared loop rules, visible audit-to-Stage-1
+hand-off, and explicit token-limit truncation handling.
+
+### Added
+- **Loop mode** (Settings → Cycle → "Run loop automatically" + cycles 1–50):
+  Run/Continue now execute N full cycles back-to-back — after each cycle the
+  app auto-continues (new prompt becomes current, report + change log fed
+  back into Stage 1). Config fields: `loop_enabled`, `loop_cycles`, `rules`.
+- **Loop rules**: a standing-constraints field injected into the Stage 1 user
+  message of EVERY cycle as a `LOOP RULES` section (size limits, bans,
+  invariants). Shown only while the loop is enabled; fixed for the whole run.
+- Loop UI: top-bar progress badge (`Loop 2/5`), loop controls in the Cycle
+  card, and a note in the Continue dialog when the loop is on.
+- **Token-limit truncation detection**: a stage is flagged `truncated` when
+  the answer hits the output limit (`finish_reason: length`/`max_tokens` or
+  `completion_tokens >= the slot's max_tokens`). Per-cycle `token_warning`
+  aggregate drives a warning banner + toast + chip tooltips, with guidance to
+  lower the reasoning effort or switch thinking off for the affected slot.
+- Visible **Stage 1 context indicator**: the Stage 1 card header shows what
+  extra material this cycle's message actually carries — `context: audit
+  findings (N chars) + loop rules (N chars)` — so the AUDIT→Stage-1 and
+  loop-rules hand-offs are confirmed in the UI; the server also logs the same
+  context on every Stage 1 start.
+- Per-cycle artifacts in loop mode: each loop cycle saves its own
+  `iterations/iteration_NNN/` folder; `metadata.json` now records the loop
+  counters (`loop.total`/`loop.done`), the `rules` text and the `token_warning`.
+- e2e: mode-in-start-response check after an audit Continue; loop rules
+  message checks; truncated Stage 1 (`truncated=true` + warning, cycle still
+  finishes); truncated Stage 2 (hard cycle error mentioning the token limit);
+  2-cycle loop (counters, iteration advance, per-cycle artifacts, meta);
+  loop+AUDIT 409; Stop inside a 5-cycle loop (stops after cycle 2).
+
+### Fixed
+- **Stale AUDIT banner after Continue**: `st.mode` was still set inside the
+  run task, so the `/api/cycle/start` response and the first "running"
+  snapshot of a continue-after-audit still carried `mode: "AUDIT"` and the UI
+  showed the AUDIT note on the new OPTIMIZE cycle. The new cycle's mode is now
+  set before any snapshot is published.
+- **Truncated Stage 2 as a prompt**: the Stage 2 fallback could treat a
+  token-truncated writer answer as the new prompt (the sentinel lines were
+  missing, so the whole cut-off text became `new_prompt`). A truncated Stage 2
+  answer now fails the cycle with an explicit error instead.
+- Artifacts of a cleanly finished loop cycle are no longer overwritten when
+  the run is Stopped between cycles (per-iteration save guard).
+
+### Changed
+- `mock_router.py` simulates truncation: with `max_tokens <= 4` it sends the
+  first content chunk only and ends the stream with
+  `finish_reason: "length"` (used by the e2e truncation tests).
+- App version bumped to `1.5.0`; UI cache bumped to `app.js?v=8`.
+
 ## [1.4.0] — 2026-12-03
 
 Continue after an AUDIT: the audit now leads into a change cycle instead of

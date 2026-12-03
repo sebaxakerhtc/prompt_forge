@@ -60,10 +60,15 @@ class StageRecord:
     reasoning: str = ""
     error: str = ""
     usage: Optional[Dict[str, int]] = None  # {prompt_tokens, completion_tokens, total_tokens}
+    # True when the answer hit the output token limit (finish_reason
+    # "length"/"max_tokens" or completion_tokens >= the slot's max_tokens):
+    # the text is cut off mid-answer.
+    truncated: bool = False
 
     def reset(self) -> None:
         self.status, self.content, self.reasoning, self.error = "idle", "", "", ""
         self.usage = None
+        self.truncated = False
 
 
 @dataclass
@@ -88,6 +93,15 @@ class CycleState:
     changelog: str = ""
     parse_status: str = ""
     parse_warnings: List[str] = field(default_factory=list)
+    # Token-exhaustion notice for the current cycle (cleared per cycle):
+    # which stage(s) were cut off by the output limit and what to do.
+    token_warning: str = ""
+    # Loop mode (1.5.0): total cycles planned for this run and how many
+    # already finished. loop_total == 0 means "no loop" (single cycle).
+    loop_total: int = 0
+    loop_done: int = 0
+    # Standing rules injected into every Stage 1 message of this run.
+    rules: str = ""
     status: str = "idle"  # idle | running | done | error | stopped
     error: str = ""
     last_run_at: str = ""
@@ -100,6 +114,7 @@ class CycleState:
         self.parse_status = ""
         self.parse_warnings = []
         self.audit_report = ""
+        self.token_warning = ""
         self.error = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -116,6 +131,10 @@ class CycleRunner:
         self.stop_event = asyncio.Event()
         self._subscribers: set = set()
         self._task: Optional[asyncio.Task] = None
+        # Iteration number whose artifacts were already written (so a
+        # terminal "stopped between loop cycles" state does not re-save and
+        # overwrite the clean metadata of a finished cycle).
+        self._saved_iteration: Optional[int] = None
 
     # -- state helpers -----------------------------------------------------
 
@@ -147,6 +166,10 @@ class CycleRunner:
         st.prev_changelog = ""
         st.iteration = 1
         st.status = "idle"
+        st.loop_total = 0
+        st.loop_done = 0
+        st.rules = ""
+        self._saved_iteration = None
         self.publish({"event": "state", "data": self.snapshot()})
 
     def set_target(self, content: str, filename: str = "", path: str = "") -> None:
@@ -179,6 +202,12 @@ class CycleRunner:
                 "Test case is empty. Stages 2-3 need it - fill it in Settings "
                 "or switch the mode to AUDIT."
             )
+        if self.cfg.loop_enabled and self.cfg.mode == "AUDIT":
+            raise RuntimeError(
+                "Loop is not supported in AUDIT mode: an audit produces "
+                "findings, not a prompt to iterate on. Uncheck the loop or "
+                "use a change mode."
+            )
         if action == "continue":
             self._prepare_continue()
         else:
@@ -186,12 +215,25 @@ class CycleRunner:
             # cycle starts from a clean slate (after Stop/error, the old text
             # would otherwise be kept and the new answer appended to it).
             st.reset_stages()
+        # Fix for the stale mode banner: the mode of the NEW cycle is set
+        # before any snapshot is published, so the /api/cycle/start response
+        # and the "running" state already carry the correct mode (the UI
+        # would otherwise show the previous cycle's AUDIT note on a
+        # continue-after-audit).
+        st.mode = self.cfg.mode
         # The user comment is one-shot: capture it for this cycle, then clear it
         # from config (and persist) so it is never auto-sent on the next
         # "Continue". It stays in self._active_comment for this run.
         self._active_comment = self.cfg.comment
         self.cfg.comment = ""
         self.cfg.save()
+        # Loop plan for this run (1.5.0): N back-to-back cycles, or a single
+        # cycle when the loop is off. The rules are fixed for the whole run
+        # and injected into every Stage 1 message of it.
+        st.loop_done = 0
+        st.loop_total = max(1, self.cfg.loop_cycles) if self.cfg.loop_enabled else 0
+        st.rules = self.cfg.rules if self.cfg.loop_enabled else ""
+        self._saved_iteration = None
         # Mark the cycle as running (and broadcast it) BEFORE the task starts:
         # the /api/cycle/start HTTP response must already carry status=running,
         # otherwise the UI applies a stale snapshot and the Stop button stays
@@ -251,10 +293,32 @@ class CycleRunner:
         st.seed = self.cfg.seed
         st.target_file = self.cfg.target_file or st.target_file
         self.publish({"event": "state", "data": self.snapshot()})
+        # completed_last: the last cycle finished cleanly and its artifacts +
+        # cycle_end were already published per-cycle (loop mode, 1.5.0) — in
+        # that case the finally block must not publish a duplicate cycle_end.
+        completed_last = False
         try:
-            await self._run_cycle()
-            st.status = "done"
-            st.last_run_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            while True:
+                await self._run_cycle()
+                st.status = "done"
+                st.last_run_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                st.loop_done += 1
+                self._save_artifacts()
+                self.publish({"event": "state", "data": self.snapshot()})
+                self.publish({"event": "cycle_end", "data": self.snapshot()})
+                if not st.loop_total or st.loop_done >= st.loop_total:
+                    st.loop_total = 0
+                    completed_last = True
+                    break
+                # Between cycles: honor a Stop requested while the previous
+                # cycle was finishing — the run stops here, cleanly, without
+                # starting the next cycle.
+                if self.stop_event.is_set():
+                    st.status = "stopped"
+                    break
+                self._prepare_continue()
+                st.status = "running"
+                self.publish({"event": "state", "data": self.snapshot()})
         except StopRequested:
             st.status = "stopped"
             self._mark_running_stages(st)
@@ -277,7 +341,8 @@ class CycleRunner:
         finally:
             self._save_artifacts()
             self.publish({"event": "state", "data": self.snapshot()})
-            self.publish({"event": "cycle_end", "data": self.snapshot()})
+            if not completed_last:
+                self.publish({"event": "cycle_end", "data": self.snapshot()})
 
     @staticmethod
     def _mark_running_stages(st: CycleState, error: str = "") -> None:
@@ -314,6 +379,7 @@ class CycleRunner:
             self.stop_event,
         )
         rec.usage = result.usage
+        rec.truncated = _is_truncated(result, slot.max_tokens)
         if result.usage:
             self.publish({"event": "usage", "stage": stage, "data": result.usage})
         return result
@@ -330,6 +396,22 @@ class CycleRunner:
                 "No test case provided. Stages 2-3 need a test case to compare OLD and NEW."
             )
 
+        # Visible hand-off context: what is actually being fed into Stage 1
+        # this cycle (audit findings / loop rules included).
+        print(
+            f"[stage1] mode={cfg.mode} comment={len(self._active_comment)} "
+            f"prompt={len(st.current_prompt)} report={len(st.eval_report)} "
+            f"changelog={len(st.prev_changelog)} audit={len(st.audit_report)} "
+            f"rules={len(st.rules)}"
+        )
+
+        def add_token_warning(text: str) -> None:
+            # Aggregate per-stage truncation notices into one cycle warning.
+            st.token_warning = (
+                f"{st.token_warning}; {text}" if st.token_warning else text
+            )
+            self.publish({"event": "state", "data": self.snapshot()})
+
         # ---- Stage 1: specialist analysis + full revised prompt ----
         lang = LANG_DIRECTIVES.get(cfg.response_language, LANG_DIRECTIVES["russian"])
         s1_messages = [
@@ -343,6 +425,7 @@ class CycleRunner:
                     st.eval_report,
                     st.prev_changelog,
                     st.audit_report,
+                    st.rules,
                 ),
             },
         ]
@@ -350,6 +433,13 @@ class CycleRunner:
         st.stage1.content = s1.content
         st.stage1.reasoning = s1.reasoning
         st.stage1.status = "done"
+        if st.stage1.truncated:
+            add_token_warning(
+                "Stage 1 (Improver) answer was cut off by the output token "
+                "limit (finish_reason=length) — the analysis may be incomplete. "
+                "Lower the reasoning effort or switch thinking off for the "
+                "Improver slot (Settings -> Model slots)."
+            )
         self.publish({"event": "state", "data": self.snapshot()})
 
         if cfg.mode == "AUDIT":
@@ -387,6 +477,17 @@ class CycleRunner:
                 "data": self.snapshot(),
             }
         )
+        if st.stage2.truncated:
+            # A token-truncated writer answer must never become the new
+            # prompt: fail the cycle loudly instead of promoting a cut-off
+            # prompt (the UI shows the warning banner with what to change).
+            raise RuntimeError(
+                "Stage 2 (Writer) answer was cut off by the output token "
+                "limit (finish_reason=length) — the new prompt would be "
+                "incomplete. Lower the reasoning effort or switch thinking "
+                "off for the Writer slot (Settings -> Model slots), then run "
+                "the cycle again."
+            )
         if not st.new_prompt:
             raise RuntimeError(
                 "Stage 2 produced an empty new prompt. Check the raw Stage 2 answer."
@@ -473,6 +574,21 @@ class CycleRunner:
         st.plan_new.usage = new_res.usage
         st.plan_old.status = "done"
         st.plan_new.status = "done"
+        for label, res in (("OLD", old_res), ("NEW", new_res)):
+            rec = st.plan_old if label == "OLD" else st.plan_new
+            rec.truncated = _is_truncated(res, cfg.generator.max_tokens)
+        truncated_gen = [
+            label
+            for label, rec in (("OLD", st.plan_old), ("NEW", st.plan_new))
+            if rec.truncated
+        ]
+        if truncated_gen:
+            add_token_warning(
+                f"Generator {', '.join(truncated_gen)} run answer(s) were cut off "
+                "by the output token limit — the Stage 3 comparison may be "
+                "skewed. Lower the reasoning effort or switch thinking off for "
+                "the Generator slot (Settings -> Model slots)."
+            )
         if old_res.usage:
             self.publish({"event": "usage", "stage": "plan_old", "data": old_res.usage})
         if new_res.usage:
@@ -504,12 +620,22 @@ class CycleRunner:
         st.stage3.reasoning = s3.reasoning
         st.stage3.usage = s3.usage
         st.stage3.status = "done"
+        if st.stage3.truncated:
+            add_token_warning(
+                "Stage 3 (Evaluator) answer was cut off by the output token "
+                "limit — the report is incomplete. Lower the reasoning effort "
+                "or switch thinking off for the Evaluator slot "
+                "(Settings -> Model slots)."
+            )
+            self.publish({"event": "state", "data": self.snapshot()})
 
     # -- artifacts -------------------------------------------------------------
 
     def _save_artifacts(self) -> None:
         st = self.state
         if st.status == "running":
+            return
+        if st.iteration == self._saved_iteration:
             return
         if not (st.stage1.content or st.stage2.content or st.stage3.content):
             return
@@ -550,6 +676,9 @@ class CycleRunner:
             "parse_status": st.parse_status,
             "target_file": st.target_file,
             "comment": self._active_comment,
+            "loop": {"total": st.loop_total, "done": st.loop_done},
+            "rules": st.rules,
+            "token_warning": st.token_warning,
             "char_counts": {
                 "current_prompt": len(st.current_prompt),
                 "new_prompt": len(st.new_prompt),
@@ -563,9 +692,28 @@ class CycleRunner:
         (directory / "metadata.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        self._saved_iteration = st.iteration
 
 
 # -- module helpers -------------------------------------------------------------
+
+
+def _is_truncated(result: Any, max_tokens: int) -> bool:
+    """Detect an answer cut off by the output token limit.
+
+    Two signals (either is enough): the server said so explicitly
+    (finish_reason "length" / "max_tokens"), or the reported completion
+    tokens reached the requested limit.
+    """
+    if result.finish_reason in ("length", "max_tokens"):
+        return True
+    usage = result.usage or {}
+    try:
+        completion = int(usage.get("completion_tokens") or 0)
+        limit = int(max_tokens or 0)
+    except (TypeError, ValueError):
+        return False
+    return limit > 0 and completion >= limit
 
 
 def _unwrap_group(eg: ExceptionGroup) -> Exception:

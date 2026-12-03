@@ -23,6 +23,7 @@
   </div>
 
   <div class="iter-badge" id="iterBadge">Iteration 1</div>
+  <div class="iter-badge loop-badge" id="loopBadge" hidden></div>
   <div class="status-chip" id="cycleStatus">IDLE</div>
   <span class="save-indicator" id="saveIndicator"></span>
 
@@ -123,6 +124,27 @@
         <textarea id="cfgComment" rows="3"
                   placeholder="What to fix / optimize / restructure (one-shot)"></textarea>
       </label>
+
+      <div class="loop-row">
+        <label class="checkline" style="margin-bottom: 4px;">
+          <input type="checkbox" id="cfgLoop" />
+          Run loop automatically
+        </label>
+        <label style="flex: 1;">Cycles
+          <input type="number" id="cfgLoopCycles" min="1" max="50" step="1" value="5" />
+        </label>
+      </div>
+      <p class="hint">Loop = N back-to-back cycles: each cycle continues into the
+        next one automatically (new prompt becomes current, report + change log
+        are fed back). Stop works during a cycle and between cycles. Not
+        available in AUDIT mode.</p>
+      <div id="loopRulesWrap" hidden>
+        <label>Loop rules
+          <span class="hint inline">(applied to EVERY cycle: size limits, bans, invariants&hellip;)</span>
+          <textarea id="cfgRules" rows="3"
+                    placeholder="e.g. keep the prompt under 40K chars; do not add examples — they lead to template output"></textarea>
+        </label>
+      </div>
     </section>
 
   </aside>
@@ -130,6 +152,7 @@
   <section class="col main">
 
     <div class="error-banner" id="errorBanner" hidden></div>
+    <div class="warn-banner" id="warnBanner" hidden></div>
     <div class="audit-note" id="auditNote" hidden>
       <b>AUDIT mode:</b> only Stage 1 runs (analysis &amp; recommendations).
       Stages 2&ndash;3 are skipped.<br>
@@ -149,6 +172,7 @@
         </div>
         <span class="chip" id="chip-stage1">idle</span>
         <span class="tok-counter" id="tok-stage1"></span>
+        <span class="hint" id="ctx-stage1"></span>
       </header>
       <div class="stage-body">
         <details class="thinking">
@@ -250,7 +274,7 @@
 </main>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=7"></script>
+<script src="/static/app.js?v=8"></script>
 </body>
 </html>
 

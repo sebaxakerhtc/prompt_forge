@@ -44,7 +44,7 @@ STATIC_DIR = ROOT / "static"
 cfg = Config.load()
 runner = CycleRunner(cfg)
 
-app = FastAPI(title="Prompt Forge", version="1.4.0")
+app = FastAPI(title="Prompt Forge", version="1.5.0")
 
 
 # -- pages --------------------------------------------------------------------
@@ -109,6 +109,15 @@ async def post_config(request: Request) -> Dict[str, Any]:
             setattr(cfg, key, str(data[key]))
     if "analyze_reasoning" in data:
         cfg.analyze_reasoning = bool(data["analyze_reasoning"])
+    if "loop_enabled" in data:
+        cfg.loop_enabled = bool(data["loop_enabled"])
+    if "loop_cycles" in data:
+        try:
+            cfg.loop_cycles = max(1, min(50, int(data["loop_cycles"])))
+        except (TypeError, ValueError):
+            cfg.loop_cycles = 5
+    if "rules" in data:
+        cfg.rules = str(data["rules"])
     for key in ("improver", "writer", "generator", "evaluator"):
         if isinstance(data.get(key), dict):
             merged = {**getattr(cfg, key).__dict__,

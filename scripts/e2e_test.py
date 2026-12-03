@@ -355,6 +355,8 @@ def main() -> int:
         check("mode OPTIMIZE restored", status == 200, str(status))
         status, st = req("POST", "/api/cycle/start", {"action": "continue"})
         check("continue after audit accepted", status == 200, str(status))
+        check("continue response already carries the new mode (no stale AUDIT banner)",
+              st.get("mode") == "OPTIMIZE", str(st.get("mode")))
         check("audit-continue keeps the current prompt (not the analysis)",
               "test planner V2" in st.get("current_prompt", ""),
               str(st.get("current_prompt", "")[:60]))
@@ -368,6 +370,140 @@ def main() -> int:
               str({k: st[k]["status"] for k in ("stage2", "stage3")}))
         check("post-audit iteration incremented", st["iteration"] == 3,
               str(st["iteration"]))
+
+        # ---- token exhaustion (1.5.0) ----
+        # The mock router truncates the answer (finish_reason "length") when
+        # max_tokens <= 4.
+        status, _ = req("POST", "/api/config", {"improver": {"max_tokens": 4}})
+        check("improver max_tokens=4 saved", status == 200, str(status))
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("truncated run accepted", status == 200, str(status))
+        st = wait_done()
+        check("truncated stage1 flagged",
+              st["stage1"].get("truncated") is True,
+              str({k: st["stage1"].get(k) for k in ("status", "truncated")}))
+        check("token warning mentions the limit",
+              "token limit" in st.get("token_warning", ""),
+              str(st.get("token_warning")))
+        check("stage1 truncation does not kill the cycle",
+              st.get("status") == "done", str(st.get("error", "")))
+        status, _ = req("POST", "/api/config",
+                        {"improver": {"max_tokens": 1024}})
+        check("improver max_tokens restored", status == 200, str(status))
+
+        # A token-truncated Stage 2 (Writer) must hard-fail the cycle
+        # instead of promoting a cut-off prompt.
+        status, _ = req("POST", "/api/config", {"writer": {"max_tokens": 4}})
+        check("writer max_tokens=4 saved", status == 200, str(status))
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("truncated stage2 run accepted", status == 200, str(status))
+        st = wait_done()
+        check("truncated stage2 fails the cycle",
+              st.get("status") == "error"
+              and st["stage2"].get("truncated") is True,
+              str({k: st.get(k) for k in ("status", "error")}))
+        check("truncated stage2 error mentions the token limit",
+              "token limit" in st.get("error", ""), str(st.get("error", "")))
+        status, _ = req("POST", "/api/config", {"writer": {"max_tokens": 1024}})
+        check("writer max_tokens restored", status == 200, str(status))
+
+        # ---- loop mode (1.5.0) ----
+        msg_rules = stage1_user_message("OPTIMIZE", "", "P", "", "",
+                                        rules="RULE XYZ")
+        check("stage1 message carries loop rules",
+              "RULE XYZ" in msg_rules and "LOOP RULES" in msg_rules)
+        check("stage1 message without rules has no rules section",
+              "LOOP RULES" not in msg_plain)
+
+        # Loop + AUDIT must be rejected up front.
+        status, _ = req("POST", "/api/config",
+                        {"mode": "AUDIT", "loop_enabled": True})
+        _, st_before = req("GET", "/api/state")
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("loop in AUDIT mode rejected (409)",
+              status == 409 and "AUDIT" in str(st.get("detail", "")),
+              f"{status} {str(st)[:80]}")
+        _, st = req("GET", "/api/state")
+        check("state unchanged after rejected loop start",
+              st.get("status") == st_before.get("status")
+              and st.get("status") != "running",
+              str(st.get("status")))
+
+        status, cfg = req("POST", "/api/config",
+                          {"mode": "OPTIMIZE", "loop_enabled": True,
+                           "loop_cycles": 2, "rules": "RULE XYZ"})
+        check("loop config saved",
+              status == 200 and cfg.get("loop_enabled") is True
+              and cfg.get("loop_cycles") == 2
+              and cfg.get("rules") == "RULE XYZ",
+              str({k: cfg.get(k) for k in
+                   ("loop_enabled", "loop_cycles", "rules")}))
+
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("loop start accepted", status == 200, str(status))
+        check("loop state initialized",
+              st.get("loop_total") == 2 and st.get("loop_done") == 0
+              and st.get("rules") == "RULE XYZ",
+              str({k: st.get(k) for k in
+                   ("loop_total", "loop_done", "rules")}))
+        iter_before = st.get("iteration", 0)
+        st = wait_done()
+        check("loop finished", st.get("status") == "done",
+              str(st.get("error", "")))
+        check("loop ran all cycles and reset the counters",
+              st.get("loop_done") == 2 and st.get("loop_total") == 0,
+              str({k: st.get(k) for k in ("loop_total", "loop_done")}))
+        check("loop advanced the iteration",
+              st.get("iteration") == iter_before + 1,
+              str(st.get("iteration")))
+        _, hist = req("GET", "/api/history")
+        names = [i["name"] for i in hist["iterations"]]
+        check("loop saved per-cycle artifacts",
+              f"iteration_{iter_before + 1:03d}" in names, str(names))
+        _, meta = req(
+            "GET",
+            f"/api/history/iteration_{iter_before + 1:03d}/file/metadata.json",
+        )
+        meta_obj = json.loads(meta["content"])
+        check("loop meta recorded",
+              meta_obj.get("loop", {}).get("total") == 2
+              and meta_obj.get("loop", {}).get("done") == 2
+              and meta_obj.get("rules") == "RULE XYZ",
+              str({k: meta_obj.get(k) for k in ("loop", "rules")}))
+
+        # ---- stop inside a loop ----
+        status, cfg = req("POST", "/api/config",
+                          {"loop_enabled": True, "loop_cycles": 5})
+        check("loop=5 config saved",
+              status == 200 and cfg.get("loop_cycles") == 5,
+              str(cfg.get("loop_cycles")))
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("loop stop-test start accepted", status == 200, str(status))
+        deadline = time.time() + 30
+        saw_two = False
+        while time.time() < deadline:
+            _, st = req("GET", "/api/state")
+            if st.get("loop_done", 0) >= 2:
+                saw_two = True
+                break
+            time.sleep(0.1)
+        check("loop reached cycle 2", saw_two, str(st.get("loop_done")))
+        status, _ = req("POST", "/api/cycle/stop")
+        check("stop accepted", status == 200, str(status))
+        st = wait_done()
+        check("loop stopped on request", st.get("status") == "stopped",
+              str(st.get("status")))
+        check("loop did not run further cycles", st.get("loop_done") == 2,
+              str(st.get("loop_done")))
+        check("stopped loop keeps the total", st.get("loop_total") == 5,
+              str(st.get("loop_total")))
+
+        status, cfg = req("POST", "/api/config",
+                          {"loop_enabled": False, "rules": ""})
+        check("loop disabled again",
+              status == 200 and cfg.get("loop_enabled") is False
+              and cfg.get("rules") == "",
+              str(cfg.get("loop_enabled")))
     finally:
         app.terminate()
         mock.terminate()

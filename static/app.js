@@ -356,11 +356,16 @@ function applyState(s) {
 
   for (const stage of STAGE_KEYS) hydrateStage(stage, s[stage]);
 
-  setChip("chip-stage1", s.stage1.status, s.stage1.error);
-  setChip("chip-stage2", s.stage2.status, s.stage2.error);
-  setChip("chip-stage3", s.stage3.status, s.stage3.error);
-  setChip("chip-plan_old", s.plan_old.status, s.plan_old.error);
-  setChip("chip-plan_new", s.plan_new.status, s.plan_new.error);
+  setChip("chip-stage1", s.stage1.status, s.stage1.error
+    || (s.stage1.truncated ? "cut off by the token limit" : ""));
+  setChip("chip-stage2", s.stage2.status, s.stage2.error
+    || (s.stage2.truncated ? "cut off by the token limit" : ""));
+  setChip("chip-stage3", s.stage3.status, s.stage3.error
+    || (s.stage3.truncated ? "cut off by the token limit" : ""));
+  setChip("chip-plan_old", s.plan_old.status, s.plan_old.error
+    || (s.plan_old.truncated ? "cut off by the token limit" : ""));
+  setChip("chip-plan_new", s.plan_new.status, s.plan_new.error
+    || (s.plan_new.truncated ? "cut off by the token limit" : ""));
   for (const stage of ["stage1", "stage2", "stage3"]) {
     $("card-" + stage).classList.toggle("active", s[stage].status === "running");
     $("card-" + stage).classList.toggle("dimmed",
@@ -368,6 +373,19 @@ function applyState(s) {
   }
 
   $("iterBadge").textContent = "Iteration " + s.iteration;
+  // Loop badge: visible while a loop run is active (or was just stopped).
+  const loopBadge = $("loopBadge");
+  if (s.loop_total > 0) {
+    loopBadge.hidden = false;
+    loopBadge.textContent = "Loop " +
+      Math.min((s.loop_done || 0) + 1, s.loop_total) + "/" + s.loop_total;
+    loopBadge.title = s.loop_done
+      ? s.loop_done + " of " + s.loop_total + " cycles finished"
+      : "loop of " + s.loop_total + " cycles started";
+  } else {
+    loopBadge.hidden = true;
+    loopBadge.textContent = "";
+  }
   const cs = $("cycleStatus");
   cs.textContent = s.status.toUpperCase();
   cs.className = "status-chip" +
@@ -386,8 +404,27 @@ function applyState(s) {
     banner.textContent = "";
   }
 
+  // Token-exhaustion warning (per cycle): which stage was cut off by the
+  // output limit and what to change.
+  const warnBanner = $("warnBanner");
+  if (s.token_warning) {
+    warnBanner.hidden = false;
+    warnBanner.textContent = "⚠ " + s.token_warning;
+  } else {
+    warnBanner.hidden = true;
+    warnBanner.textContent = "";
+  }
+
   $("auditNote").hidden = s.mode !== "AUDIT";
   $("seedHint").textContent = s.seed ? `(seed ${s.seed})` : "(seed: random)";
+
+  // Stage 1 context indicator: what extra material this cycle's Stage 1
+  // message actually carries (audit findings / loop rules) — a visible
+  // confirmation of the AUDIT->Stage-1 and loop-rules hand-offs.
+  const ctxParts = [];
+  if (s.audit_report) ctxParts.push("audit findings (" + s.audit_report.length + " chars)");
+  if (s.rules) ctxParts.push("loop rules (" + s.rules.length + " chars)");
+  $("ctx-stage1").textContent = ctxParts.length ? "context: " + ctxParts.join(" + ") : "";
 
   $("tab-newprompt").textContent = s.new_prompt ||
     (s.parse_status === "audit" && s.status === "done"
@@ -474,6 +511,9 @@ function connectEvents() {
       renderTokenCounter(stage);
     } else if (msg.event === "cycle_end") {
       applyState(msg.data);
+      if (msg.data && msg.data.token_warning) {
+        toast("Token limit hit: " + msg.data.token_warning, "warn");
+      }
       loadHistory();
     }
   };
@@ -715,6 +755,10 @@ function fillConfig() {
   $("cfgResponseLanguage").value = cfg.response_language || "russian";
   $("cfgTestCase").value = cfg.test_case || "";
   $("cfgComment").value = cfg.comment || "";
+  $("cfgLoop").checked = !!cfg.loop_enabled;
+  $("cfgLoopCycles").value = cfg.loop_cycles || 5;
+  $("cfgRules").value = cfg.rules || "";
+  $("loopRulesWrap").hidden = !$("cfgLoop").checked;
   $("targetPath").value = cfg.target_file || "";
   for (const name of SLOTS) {
     const s = cfg[name];
@@ -751,6 +795,9 @@ async function saveConfigNow() {
     test_case: $("cfgTestCase").value,
     comment: $("cfgComment").value,
     target_file: $("targetPath").value.trim(),
+    loop_enabled: $("cfgLoop").checked,
+    loop_cycles: Math.max(1, Math.round(parseFloat($("cfgLoopCycles").value) || 5)),
+    rules: $("cfgRules").value,
     improver: slotPayload("improver"),
     writer: slotPayload("writer"),
     generator: slotPayload("generator"),
@@ -845,6 +892,11 @@ async function startCycle(action) {
       "or use AUDIT mode.", "err");
     return;
   }
+  if (cfg && cfg.loop_enabled && cfg.mode === "AUDIT") {
+    toast("Loop is not supported in AUDIT mode — uncheck the loop or use " +
+      "a change mode.", "err");
+    return;
+  }
   // Continuing from an AUDIT needs a change mode: the audit produced
   // findings (fed to Stage 1), not a new prompt.
   if (action === "continue" && runnerState &&
@@ -888,12 +940,16 @@ function bindCycleButtons() {
         "OPTIMIZE first.", "err");
       return;
     }
+    const loopPart = (cfg && cfg.loop_enabled)
+      ? "\n\nLoop is enabled: " + (cfg.loop_cycles || 1) +
+        " cycles will run automatically (Stop works between cycles)."
+      : "";
     const text = fromAudit
       ? "Apply the audit?\n\nThe next cycle runs in mode " +
         (cfg ? cfg.mode : "") + " with the audit findings fed into Stage 1. " +
-        "The target prompt stays unchanged until you save it."
+        "The target prompt stays unchanged until you save it." + loopPart
       : "Start the next iteration?\n\nThe NEW prompt becomes the current prompt; " +
-        "the report and change log are fed back into Stage 1.";
+        "the report and change log are fed back into Stage 1." + loopPart;
     if (confirm(text)) {
       startCycle("continue");
     }
@@ -980,6 +1036,13 @@ function bindSimpleFields() {
   }
   $("cfgAnalyzeReasoning").addEventListener("change", scheduleConfigSave);
   $("cfgResponseLanguage").addEventListener("change", scheduleConfigSave);
+  $("cfgLoop").addEventListener("change", () => {
+    $("loopRulesWrap").hidden = !$("cfgLoop").checked;
+    scheduleConfigSave();
+  });
+  for (const id of ["cfgLoopCycles", "cfgRules"]) {
+    $(id).addEventListener("input", scheduleConfigSave);
+  }
   $("btnModels").onclick = refreshModels;
   $("cfgEndpoint").addEventListener("input", scheduleConfigSave);
   $("cfgApiKey").addEventListener("input", scheduleConfigSave);

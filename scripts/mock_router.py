@@ -59,6 +59,16 @@ class Handler(BaseHTTPRequestHandler):
         )
         reasoning, chunks = self._pick(sys_text)
         include_usage = bool(body.get("stream_options", {}).get("include_usage"))
+        # Token-exhaustion simulation (1.5.0): with a tiny max_tokens the
+        # answer is cut off after the first content chunk and the stream ends
+        # with finish_reason "length" — exactly like a real server at the
+        # output limit. Used by the e2e truncation tests.
+        truncated = False
+        try:
+            truncated = int(body.get("max_tokens") or 0) <= 4
+        except (TypeError, ValueError):
+            truncated = False
+        content_chunks = chunks[:1] if truncated else chunks
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -67,15 +77,15 @@ class Handler(BaseHTTPRequestHandler):
             payload = {"choices": [{"delta": {"reasoning_content": piece}}]}
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
             self.wfile.flush()
-        for piece in chunks:
+        for piece in content_chunks:
             payload = {"choices": [{"delta": {"content": piece}}]}
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
             self.wfile.flush()
-        self.wfile.write(
-            b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'
-        )
+        finish = "length" if truncated else "stop"
+        finish_payload = {"choices": [{"delta": {}, "finish_reason": finish}]}
+        self.wfile.write(f"data: {json.dumps(finish_payload)}\n\n".encode())
         if include_usage:
-            total_chars = sum(len(p) for p in reasoning) + sum(len(p) for p in chunks)
+            total_chars = sum(len(p) for p in reasoning) + sum(len(p) for p in content_chunks)
             est_tokens = max(1, total_chars // 3)
             usage_payload = {
                 "choices": [],

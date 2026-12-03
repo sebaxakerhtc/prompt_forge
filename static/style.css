@@ -82,6 +82,7 @@ body {
   font-weight: 600;
   color: var(--accent-2);
 }
+.loop-badge { color: var(--green); border-color: rgba(55, 201, 120, .5); }
 
 .status-chip {
   padding: 4px 12px;
@@ -198,6 +199,7 @@ textarea { resize: vertical; }
 input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); }
 
 .row { display: flex; align-items: center; gap: 10px; }
+.loop-row { display: flex; gap: 10px; align-items: flex-end; }
 .hint { font-size: 11px; color: var(--muted); margin: 4px 0; }
 .hint.missing { color: var(--red); font-weight: 600; }
 .file-row { display: flex; gap: 6px; margin-top: 4px; }
@@ -432,6 +434,15 @@ pre.mono, .mono { font-family: var(--mono); }
   background: rgba(255, 93, 93, .1);
   border: 1px solid rgba(255, 93, 93, .5);
   color: var(--red);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+.warn-banner {
+  background: rgba(232, 185, 62, .1);
+  border: 1px solid rgba(232, 185, 62, .5);
+  color: var(--amber);
   border-radius: 8px;
   padding: 10px 14px;
   margin-bottom: 12px;

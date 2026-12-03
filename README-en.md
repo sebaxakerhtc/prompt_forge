@@ -39,6 +39,21 @@ you save it.
 - **User comment** is one-shot: it is consumed at cycle start in Stage 1, then
   cleared from the config and the UI field so it is never auto-sent again on
   "Continue".
+- **Loop** (Settings → Cycle → "Run loop automatically"): N back-to-back
+  cycles — after each cycle the app continues into the next one on its own
+  (the new prompt becomes current, report + change log are fed back). The
+  optional **Loop rules** field is injected into the Stage 1 message of EVERY
+  cycle (size limits, bans, invariants). The loop badge in the top bar shows
+  progress (`Loop 2/5`); Stop works both during a cycle and between cycles
+  (a Stop between cycles finishes cleanly without starting the next one).
+  Loop is not available in AUDIT mode.
+- **Token-limit truncation**: if an answer hits the output token limit
+  (`finish_reason: length` or `completion_tokens >= max_tokens`) the stage is
+  flagged "truncated" (chip tooltip + warning banner + toast). A truncated
+  Stage 1 / generator run / Stage 3 report is kept with a visible warning; a
+  truncated Stage 2 (Writer) answer is a hard cycle error — a cut-off prompt
+  is never promoted to "new prompt". The warning tells you what to change:
+  lower the reasoning effort or switch thinking off for the affected slot.
 - **Reasoning effort** — the list depends on the provider. llama.cpp
   (`openai_compatible`): `default`, `low`, `medium`, `high`, `xhigh`, `max`;
   OpenAI and Anthropic: `default`, `low`, `medium`, `high`. `default` lets the

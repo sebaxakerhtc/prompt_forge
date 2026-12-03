@@ -54,6 +54,7 @@ def stage1_user_message(
     eval_report: str,
     prev_changelog: str,
     audit_report: str = "",
+    rules: str = "",
 ) -> str:
     parts = [f"MODE: {mode}", ""]
     parts.append("USER COMMENT:")
@@ -86,6 +87,16 @@ def stage1_user_message(
             "that audit: apply its recommendations (together with any user "
             "comment above).",
             (audit_report or "").strip(),
+            "================================",
+        ]
+    if (rules or "").strip():
+        parts += [
+            "",
+            "=== LOOP RULES (CONSTRAINTS FOR EVERY ITERATION) ===",
+            "The following standing rules apply to EVERY iteration of this "
+            "run. Respect them in your analysis and in the revised prompt "
+            "you produce (e.g. size limits, bans, invariants to preserve):",
+            (rules or "").strip(),
             "================================",
         ]
     return "\n".join(parts)

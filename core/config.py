@@ -236,6 +236,12 @@ class Config:
     analyze_reasoning: bool = False
     target_file: str = ""
     response_language: str = "russian"  # "russian" | "english"
+    # Loop mode (1.5.0): when enabled, Run/Continue execute N full cycles
+    # back-to-back (each auto-continues into the next). `rules` are the
+    # standing constraints injected into every Stage 1 user message.
+    loop_enabled: bool = False
+    loop_cycles: int = 5
+    rules: str = ""
 
     # Never written to config.json. endpoint / api_key (and the full
     # per-provider secrets map) live in the gitignored secrets.json (editable
@@ -403,6 +409,13 @@ class Config:
         # sanitize enums / types
         if cfg.mode not in MODES:
             cfg.mode = "OPTIMIZE"
+        if cfg.loop_enabled is not None:
+            cfg.loop_enabled = bool(cfg.loop_enabled)
+        try:
+            cfg.loop_cycles = max(1, min(50, int(cfg.loop_cycles or 5)))
+        except (TypeError, ValueError):
+            cfg.loop_cycles = 5
+        cfg.rules = str(cfg.rules or "")
         if cfg.provider not in PROVIDERS:
             cfg.provider = DEFAULT_PROVIDER
             active_block = cfg.slots_by_provider.get(cfg.provider, {})
