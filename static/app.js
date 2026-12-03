@@ -21,7 +21,7 @@ const MODES = [
   ["BUG_FIX", "Fix a specific broken behavior reported in the user comment."],
   ["OPTIMIZE", "Improve quality and reliability while keeping the structure."],
   ["RESTRUCTURE", "Reorganization allowed, all working behavior must be preserved."],
-  ["AUDIT", "Analysis and recommendations only (Stage 1 only, no test runs)."],
+  ["AUDIT", "Analysis and recommendations only (Stage 1). After it finishes, switch to a change mode (e.g. OPTIMIZE) and press Continue to apply the findings."],
   ["FULL_REVIEW", "Deep analysis with the most thorough revision."],
 ];
 const STAGE_KEYS = ["stage1", "stage2", "plan_old", "plan_new", "stage3"];
@@ -389,7 +389,11 @@ function applyState(s) {
   $("auditNote").hidden = s.mode !== "AUDIT";
   $("seedHint").textContent = s.seed ? `(seed ${s.seed})` : "(seed: random)";
 
-  $("tab-newprompt").textContent = s.new_prompt || "";
+  $("tab-newprompt").textContent = s.new_prompt ||
+    (s.parse_status === "audit" && s.status === "done"
+      ? "(audit mode: findings only — no new prompt. Switch to a change mode " +
+        "and press Continue to apply them.)"
+      : "");
   $("tab-changelog").textContent = s.changelog || "";
   const parseLine2 = $("parseLine");
   if (s.parse_status && s.parse_status !== "audit") {
@@ -841,6 +845,15 @@ async function startCycle(action) {
       "or use AUDIT mode.", "err");
     return;
   }
+  // Continuing from an AUDIT needs a change mode: the audit produced
+  // findings (fed to Stage 1), not a new prompt.
+  if (action === "continue" && runnerState &&
+      runnerState.status === "done" && runnerState.parse_status === "audit" &&
+      cfg && cfg.mode === "AUDIT") {
+    toast("Continue after an audit needs a change mode — switch to e.g. " +
+      "OPTIMIZE first.", "err");
+    return;
+  }
   await saveConfigNow(); // flush pending settings first
   const r = await api("/api/cycle/start", {
     method: "POST",
@@ -868,8 +881,20 @@ function bindCycleButtons() {
     toast("Stop requested — the current generation will be interrupted.", "warn");
   };
   $("btnContinue").onclick = () => {
-    if (confirm("Start the next iteration?\n\nThe NEW prompt becomes the current prompt; " +
-      "the report and change log are fed back into Stage 1.")) {
+    const s = runnerState || {};
+    const fromAudit = s.status === "done" && s.parse_status === "audit";
+    if (fromAudit && cfg && cfg.mode === "AUDIT") {
+      toast("Continue after an audit needs a change mode — switch to e.g. " +
+        "OPTIMIZE first.", "err");
+      return;
+    }
+    const text = fromAudit
+      ? "Apply the audit?\n\nThe next cycle runs in mode " +
+        (cfg ? cfg.mode : "") + " with the audit findings fed into Stage 1. " +
+        "The target prompt stays unchanged until you save it."
+      : "Start the next iteration?\n\nThe NEW prompt becomes the current prompt; " +
+        "the report and change log are fed back into Stage 1.";
+    if (confirm(text)) {
       startCycle("continue");
     }
   };

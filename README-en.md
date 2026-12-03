@@ -25,8 +25,11 @@ generation (both selectable in the UI).
 | 2 | Auditor | final audit; outputs the FINAL prompt and a CHANGE LOG, each under its own sentinel line |
 | 3 | Evaluator | runs OLD vs NEW generator on the same test case (same seed) and writes a report with a verdict |
 
-Modes: `BUG_FIX`, `OPTIMIZE`, `RESTRUCTURE`, `AUDIT` (Stage 1 only),
-`FULL_REVIEW`.
+Modes: `BUG_FIX`, `OPTIMIZE`, `RESTRUCTURE`, `AUDIT` (Stage 1 only: analysis
+and recommendations), `FULL_REVIEW`. After an audit finishes, switch to a
+change mode (e.g. `OPTIMIZE`) and press **Continue →**: the audit findings are
+fed into Stage 1 of the next cycle; the target prompt stays unchanged until
+you save it.
 
 - Reasoning traces (`reasoning_content`) are separated from the answer in every
   stage and shown in collapsible "Thinking" panels; every stage and plan has a

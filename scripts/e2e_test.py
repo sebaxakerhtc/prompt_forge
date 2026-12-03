@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 BASE = "http://127.0.0.1:8788"
 MOCK_PORT = 9932
 APP_PORT = 8788
@@ -313,6 +314,60 @@ def main() -> int:
         check("re-run finished", st.get("status") == "done",
               st.get("error", ""))
         run_iteration_checks(st)
+
+        # ---- AUDIT mode + continue after audit (1.4.0) ----
+        # The Stage 1 user message must carry the audit findings.
+        from core.messages import stage1_user_message
+        msg = stage1_user_message("OPTIMIZE", "", "P", "", "",
+                                  audit_report="FINDINGS XYZ")
+        check("stage1 message carries audit findings",
+              "FINDINGS XYZ" in msg and "PREVIOUS AUDIT FINDINGS" in msg)
+        msg_plain = stage1_user_message("OPTIMIZE", "", "P", "", "")
+        check("stage1 message without audit has no findings section",
+              "PREVIOUS AUDIT FINDINGS" not in msg_plain)
+
+        status, _ = req("POST", "/api/config", {"mode": "AUDIT"})
+        check("mode AUDIT saved", status == 200, str(status))
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("audit run accepted", status == 200, str(status))
+        st = wait_done()
+        check("audit done", st.get("status") == "done", st.get("error", ""))
+        check("audit stage1 done", st["stage1"]["status"] == "done")
+        check("audit stages 2-3 skipped",
+              all(st[k]["status"] == "skipped"
+                  for k in ("stage2", "plan_old", "plan_new", "stage3")),
+              str({k: st[k]["status"] for k in ("stage2", "plan_old",
+                                                "plan_new", "stage3")}))
+        check("audit does not expose a new prompt", st.get("new_prompt") == "")
+        check("audit findings kept in audit_report",
+              len(st.get("audit_report", "")) > 0)
+        check("audit keeps the target prompt",
+              "test planner V2" in st.get("current_prompt", ""))
+
+        # Continue while still in AUDIT mode must be rejected.
+        status, st = req("POST", "/api/cycle/start", {"action": "continue"})
+        check("continue after audit in AUDIT mode rejected (409)",
+              status == 409 and "change mode" in str(st.get("detail", "")),
+              f"{status} {str(st)[:80]}")
+
+        # Switch to a change mode: the findings are applied, prompt untouched.
+        status, _ = req("POST", "/api/config", {"mode": "OPTIMIZE"})
+        check("mode OPTIMIZE restored", status == 200, str(status))
+        status, st = req("POST", "/api/cycle/start", {"action": "continue"})
+        check("continue after audit accepted", status == 200, str(status))
+        check("audit-continue keeps the current prompt (not the analysis)",
+              "test planner V2" in st.get("current_prompt", ""),
+              str(st.get("current_prompt", "")[:60]))
+        st = wait_done()
+        check("post-audit cycle done", st.get("status") == "done",
+              st.get("error", ""))
+        check("post-audit full pipeline ran",
+              st["stage2"]["status"] == "done"
+              and st["stage3"]["status"] == "done"
+              and "test planner V2" in st["new_prompt"],
+              str({k: st[k]["status"] for k in ("stage2", "stage3")}))
+        check("post-audit iteration incremented", st["iteration"] == 3,
+              str(st["iteration"]))
     finally:
         app.terminate()
         mock.terminate()

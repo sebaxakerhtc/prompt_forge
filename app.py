@@ -44,7 +44,7 @@ STATIC_DIR = ROOT / "static"
 cfg = Config.load()
 runner = CycleRunner(cfg)
 
-app = FastAPI(title="Prompt Forge", version="1.3.1")
+app = FastAPI(title="Prompt Forge", version="1.4.0")
 
 
 # -- pages --------------------------------------------------------------------

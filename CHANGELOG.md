@@ -4,6 +4,41 @@ All notable changes to Prompt Forge. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.4.0] — 2026-12-03
+
+Continue after an AUDIT: the audit now leads into a change cycle instead of
+dead-ending.
+
+### Added
+- "Continue after audit": when the last cycle was an AUDIT, **Continue →**
+  starts the next cycle in the selected change mode (e.g. OPTIMIZE) and feeds
+  the audit findings into Stage 1 of that cycle (new "PREVIOUS AUDIT FINDINGS"
+  section in the Stage 1 user message). The target prompt stays unchanged
+  until you save it.
+- `CycleState.audit_report` holds the findings of the last AUDIT cycle.
+- UI: the Continue dialog explains the audit hand-off; the AUDIT note banner
+  and the mode hint (backend `MODE_HINTS` + UI dropdown) describe how to apply
+  the findings; the Stage 2 "new prompt" tab shows a placeholder after an
+  audit instead of an empty pane.
+
+### Fixed
+- Continue after an AUDIT used to promote the Stage 1 analysis text to
+  `current_prompt` (the audit answer was stored in `new_prompt`), destroying
+  the loaded prompt for the next cycle.
+- The AUDIT answer is no longer exposed as a "new prompt": `new_prompt` stays
+  empty after an audit, so the analysis is not shown in Stage 2 nor enabled
+  for Download / Save-to-target.
+- Continuing while the mode is still AUDIT is rejected with a clear 409
+  ("Continue after an audit needs a change mode…") on the backend and a
+  pre-flight toast in the UI.
+- e2e: new AUDIT scenario (Stages 2-3 skipped, no new prompt exposed, 409 on
+  AUDIT-mode continue, change-mode continue keeps the prompt and runs the full
+  pipeline) + unit checks that the Stage 1 message carries (or omits) the
+  audit findings.
+
+### Changed
+- App version bumped to `1.4.0`; UI cache bumped to `app.js?v=7`.
+
 ## [1.3.1] — 2026-12-03
 
 Explicit validation and error notification when the target system prompt is

@@ -53,6 +53,7 @@ def stage1_user_message(
     current_prompt: str,
     eval_report: str,
     prev_changelog: str,
+    audit_report: str = "",
 ) -> str:
     parts = [f"MODE: {mode}", ""]
     parts.append("USER COMMENT:")
@@ -76,6 +77,17 @@ def stage1_user_message(
         or "No change log yet. This is the first iteration."
     )
     parts.append("================================")
+    if (audit_report or "").strip():
+        parts += [
+            "",
+            "=== PREVIOUS AUDIT FINDINGS (AUDIT MODE, STAGE 1) ===",
+            "The findings below were produced by a previous AUDIT-mode run "
+            "over the CURRENT SYSTEM PROMPT. This iteration continues from "
+            "that audit: apply its recommendations (together with any user "
+            "comment above).",
+            (audit_report or "").strip(),
+            "================================",
+        ]
     return "\n".join(parts)
 
 

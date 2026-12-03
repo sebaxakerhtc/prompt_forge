@@ -75,6 +75,8 @@ class CycleState:
     target_name: str = ""
     eval_report: str = ""
     prev_changelog: str = ""
+    # Findings of the last AUDIT cycle; fed to Stage 1 on "Continue".
+    audit_report: str = ""
     analyze_reasoning: bool = False
     seed: str = ""
     stage1: StageRecord = field(default_factory=StageRecord)
@@ -97,6 +99,7 @@ class CycleState:
         self.changelog = ""
         self.parse_status = ""
         self.parse_warnings = []
+        self.audit_report = ""
         self.error = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -199,9 +202,28 @@ class CycleRunner:
 
     def _prepare_continue(self) -> None:
         st = self.state
-        if st.status != "done" or not st.new_prompt:
+        if st.status != "done":
             raise RuntimeError(
                 "Nothing to continue: the last cycle did not finish successfully."
+            )
+        if st.mode == "AUDIT" and st.parse_status == "audit":
+            # Continue after an audit: the audit produced findings, not a new
+            # prompt. Start the next (change) cycle with the findings fed to
+            # Stage 1; the target prompt is untouched, and the carried-over
+            # report/change log keep their meaning.
+            if self.cfg.mode == "AUDIT":
+                raise RuntimeError(
+                    "Continue after an audit needs a change mode: switch the "
+                    "mode (e.g. OPTIMIZE or FULL_REVIEW) and press Continue again."
+                )
+            findings = st.stage1.content
+            st.iteration += 1
+            st.reset_stages()
+            st.audit_report = findings
+            return
+        if not st.new_prompt:
+            raise RuntimeError(
+                "Nothing to continue: the last cycle produced no new prompt."
             )
         st.current_prompt = st.new_prompt
         st.eval_report = st.stage3.content
@@ -320,6 +342,7 @@ class CycleRunner:
                     st.current_prompt,
                     st.eval_report,
                     st.prev_changelog,
+                    st.audit_report,
                 ),
             },
         ]
@@ -332,7 +355,12 @@ class CycleRunner:
         if cfg.mode == "AUDIT":
             for name in ("stage2", "plan_old", "plan_new", "stage3"):
                 getattr(st, name).status = "skipped"
-            st.new_prompt = s1.content
+            # The audit produces findings, not a new prompt: keep them in
+            # audit_report (fed to Stage 1 on "Continue") and leave
+            # new_prompt empty so the analysis is never shown, saved or
+            # downloaded as if it were a prompt.
+            st.audit_report = s1.content
+            st.new_prompt = ""
             st.parse_status = "audit"
             return
 

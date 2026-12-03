@@ -56,7 +56,9 @@ MODE_HINTS = {
     "BUG_FIX": "Fix a specific broken behavior reported in the user comment.",
     "OPTIMIZE": "Improve quality and reliability while keeping the structure intact.",
     "RESTRUCTURE": "Reorganization allowed, but all working behavior must be preserved.",
-    "AUDIT": "Analysis and recommendations only — Stage 1 runs, Stages 2-3 are skipped.",
+    "AUDIT": ("Analysis and recommendations only - Stage 1 runs, Stages 2-3 "
+              "are skipped. After it finishes, switch to a change mode (e.g. "
+              "OPTIMIZE) and press Continue to apply the findings."),
     "FULL_REVIEW": "Deep analysis with the most thorough revision allowed.",
 }
 THINKING_OPTIONS = ("default", "off", "on")

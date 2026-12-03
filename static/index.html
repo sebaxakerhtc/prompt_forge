@@ -132,7 +132,11 @@
     <div class="error-banner" id="errorBanner" hidden></div>
     <div class="audit-note" id="auditNote" hidden>
       <b>AUDIT mode:</b> only Stage 1 runs (analysis &amp; recommendations).
-      Stages 2&ndash;3 are skipped.
+      Stages 2&ndash;3 are skipped.<br>
+      To apply the findings: switch the mode to a change mode (e.g.
+      <b>OPTIMIZE</b>) and press <b>Continue &rarr;</b> &mdash; the audit report is
+      fed into Stage 1 of the next cycle. The target prompt stays unchanged
+      until you save it.
     </div>
 
     <!-- Stage 1 -->
@@ -246,7 +250,7 @@
 </main>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=6"></script>
+<script src="/static/app.js?v=7"></script>
 </body>
 </html>
 
