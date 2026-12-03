@@ -199,6 +199,7 @@ input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent);
 
 .row { display: flex; align-items: center; gap: 10px; }
 .hint { font-size: 11px; color: var(--muted); margin: 4px 0; }
+.hint.missing { color: var(--red); font-weight: 600; }
 .file-row { display: flex; gap: 6px; margin-top: 4px; }
 .file-row input[type="text"] { flex: 1; margin-top: 0; }
 .file-row .btn { white-space: nowrap; }

@@ -2,9 +2,10 @@
 
 [English version →](README-en.md)
 
-Локальное веб-приложение для **3-ступенчатого улучшения системных промптов**.
-Общается только с вашим LLM-роутером (llama.cpp, OpenAI-совместимый API) —
-полностью офлайн, без облаков.
+Веб-приложение для **3-ступенчатого улучшения системных промптов**.
+Работает с локальным LLM-роутером (llama.cpp, OpenAI-совместимый API —
+профиль по умолчанию) и с облачными провайдерами (DeepSeek, OpenAI,
+Anthropic/Claude). Авторская конфигурация — полностью офлайн, без облаков.
 
 Автор: **sebaxakerhtc** ([GitHub](https://github.com/sebaxakerhtc)).
 
@@ -12,8 +13,8 @@
 
 Prompt Forge берёт текущий системный промпт, прогоняет его через трёх
 LLM-«специалистов» и выдаёт улучшенную версию вместе с логом изменений и
-оценочным отчётом. Всё считается на локальных моделях; в авторской
-конфигурации для экспертных стадий используется **Qwen3.8 27B**, для генерации —
+оценочным отчётом. В авторской конфигурации всё считается на локальных
+моделях: для экспертных стадий используется **Qwen3.8 27B**, для генерации —
 локальная модель (например, **Gemma4**); обе выбираются в UI.
 
 ## Как работает пайплайн
@@ -34,9 +35,51 @@ LLM-«специалистов» и выдаёт улучшенную верси
   текущим, а отчёт и лог изменений возвращаются на этап 1.
 - **User comment** — разовый: подставляется на старте цикла в этап 1, сразу
   очищается в конфиге и в поле UI, чтобы не дублироваться при «Continue».
-- **Reasoning effort** — фиксированный список `default`, `low`, `medium`,
-  `high`, `xhigh`, `max`; `default` = модель решает сама, неподдерживаемые
-  значения роутер просто игнорирует.
+- **Reasoning effort** — список зависит от провайдера. Для llama.cpp
+  (`openai_compatible`): `default`, `low`, `medium`, `high`, `xhigh`, `max`;
+  для OpenAI и Anthropic: `default`, `low`, `medium`, `high`. `default` =
+  модель решает сама, неподдерживаемые значения роутер просто игнорирует.
+
+## Провайдеры LLM
+
+Профиль провайдера выбирается в карточке **Connection** (поле **Provider**) и
+хранится в `config.json`. Провайдер определяет, как собирается запрос, какие
+параметры слотов показаны в UI и какой список значений `reasoning effort`
+доступен.
+
+Каждый провайдер имеет **свои** настройки: endpoint и API-ключ хранятся
+отдельно для каждого провайдера в `secrets.json`, а модели и параметры слотов
+— в `config.json` (раздел по провайдеру). Переключение провайдера
+восстанавливает его сохранённые настройки; провайдер без сохранённых слотов
+сохраняет текущие значения (ничего не сбрасывается).
+
+| Провайдер | API | Endpoint по умолчанию | Статус |
+|-----------|-----|-----------------------|--------|
+| `openai_compatible` (по умолчанию) | OpenAI Chat Completions (`/v1/chat/completions`) | `http://127.0.0.1:9931` | **проверено** (llama.cpp) |
+| `deepseek` | OpenAI-совместимый | `https://api.deepseek.com` | **проверено** |
+| `openai` | OpenAI Chat Completions | `https://api.openai.com` | реализовано, не проверено вживую |
+| `anthropic` | Claude Messages API (`/v1/messages`) | `https://api.anthropic.com` | реализовано, не проверено вживую |
+
+> Проект изначально разрабатывался исключительно под локальный инференс.
+> Отлаженные и проверенные пути — **llama.cpp** (`openai_compatible`) и
+> **DeepSeek**. Поддержка `openai` и `anthropic` написана по документации их
+> API (включая нативный thinking-контроль и reasoning-поля) и покрыта
+> юнит-проверками сборки запросов, но **не прогонялась против живых API** —
+> если встретите несовместимость, это ожидаемое состояние, а не баг.
+
+Нюансы по провайдерам:
+
+- **openai_compatible / deepseek** — единый OpenAI-формат; thinking
+  передаётся через `chat_template_kwargs` (llama.cpp) или нативным
+  параметром (DeepSeek `R1`).
+- **openai** — параметры `top_p`/`top_k`/`min_p` и «penalty»-поля не
+  поддерживаются reasoning-моделями (`o1`, `o3`, `o4`, `gpt-5…`) и
+  автоматически не отправляются; thinking-модели думают сами, переключателя
+  нет.
+- **anthropic** — используется нативный `/v1/messages` (system выносится в
+  отдельное поле, `max_tokens` обязателен); thinking-параметры (`thinking.type`,
+  `thinking_budget`) вычисляются из настроек слота и не показываются в UI —
+  в Claude их нельзя задать произвольно.
 
 ## Установка
 
@@ -46,14 +89,21 @@ cd prompt_forge
 pip install -r requirements.txt
 ```
 
-Endpoint и API-ключ роутера задаются в UI (карточка **Connection**) и
-сохраняются в `secrets.json` — либо создайте этот файл сами (шаблон —
-`secrets.example.json`):
+Endpoint, API-ключ и провайдер задаются в UI (карточка **Connection**) и
+сохраняются **по провайдеру**: endpoint/ключ — в `secrets.json` (блок
+провайдера), провайдер и слоты моделей — в `config.json` — либо создайте
+`secrets.json` сами (шаблон — `secrets.example.json`):
 
 ```json
 {
-  "endpoint": "http://127.0.0.1:9931",
-  "api_key": "your-key"
+  "openai_compatible": {
+    "endpoint": "http://127.0.0.1:9931",
+    "api_key": ""
+  },
+  "deepseek": {
+    "endpoint": "https://api.deepseek.com",
+    "api_key": "your-key"
+  }
 }
 ```
 
@@ -66,9 +116,12 @@ Endpoint и API-ключ роутера задаются в UI (карточка
 python app.py            # -> http://127.0.0.1:8787
 ```
 
-1. В карточке **Connection** укажите endpoint (и ключ, если нужен) — он
-   сохранится в `secrets.json`. Нажмите **Refresh models**: выпадающие списки
-   моделей заполнятся из `/v1/models` (автообновление каждые 20 с; при офлайне
+1. В карточке **Connection** выберите **Provider** (по умолчанию
+   `openai_compatible` — ваш локальный llama.cpp) и укажите endpoint (и ключ,
+   если нужен) — он сохранится в блок провайдера в `secrets.json`, провайдер
+   и модели слотов — в `config.json`. Нажмите **Refresh models**:
+   выпадающие списки моделей заполнятся из `/v1/models` (автообновление
+   каждые 20 с; при офлайне
    списка старые значения сохраняются).
 2. Для каждой роли выберите модель: **Improver** (этапы 1–2), **Generator**
    (целевая система, OLD/NEW-прогоны), **Evaluator** (этап 3). Остальные
@@ -95,8 +148,8 @@ python app.py            # -> http://127.0.0.1:8787
 
 | Файл | Что хранит |
 |------|------------|
-| `secrets.json` | endpoint + api_key (gitignored; редактируется в UI) |
-| `config.json` | слоты моделей, параметры, режим, seed, test case, … (gitignored) |
+| `secrets.json` | endpoint + api_key **для каждого провайдера** (gitignored; редактируется в UI) |
+| `config.json` | провайдер, слоты моделей **по провайдерам**, параметры, режим, seed, test case, … (gitignored) |
 | `prompts/stage1_specialist.txt` | системный промпт этапа 1 |
 | `prompts/stage2_auditor.txt` | системный промпт этапа 2 |
 | `prompts/stage3_evaluator.txt` | системный промпт этапа 3 |
@@ -105,7 +158,7 @@ python app.py            # -> http://127.0.0.1:8787
   приложения). Если файла нет, используется встроенный вариант из
   `core/prompts_builtin.py` (с предупреждением в консоли).
 - Переменные окружения (используются тестами): `PROMPT_FORGE_ENDPOINT`,
-  `PROMPT_FORGE_API_KEY` — перекрывают `secrets.json`.
+  `PROMPT_FORGE_API_KEY` — перекрывают подключение активного провайдера.
 
 ## Артефакты
 
@@ -125,7 +178,7 @@ python scripts\test_shutdown.py  # корректный выход по Ctrl+C (
 
 ```
 app.py                  FastAPI: config/state/cycle/history API + SSE
-secrets.json            endpoint + api_key (gitignored; см. secrets.example.json)
+secrets.json            per-provider endpoint + api_key (gitignored; см. secrets.example.json)
 config.json             сохранённые настройки (gitignored)
 prompts/
   stage1_specialist.txt системный промпт этапа 1
@@ -133,7 +186,8 @@ prompts/
   stage3_evaluator.txt  системный промпт этапа 3
 core/
   config.py             dataclass-конфиг + загрузка secrets/промптов
-  llm_client.py         httpx SSE-клиент, extraction reasoning_content
+  providers.py          реестр LLM-провайдеров (формат API, дефолты, UI-поля)
+  llm_client.py         httpx SSE-клиент (OpenAI + Anthropic), extraction reasoning
   messages.py           шаблоны user-сообщений этапов (EN, универсальные)
   parsing.py            sentinel-парсер этапа 2 (strict / loose / fallback)
   pipeline.py           CycleRunner: state machine + артефакты + история

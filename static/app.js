@@ -32,6 +32,10 @@ const streamText = {};   // stage -> {content, reasoning}
 const renderTimers = {};
 let saveTimer = null;
 
+// Provider registry (from /api/providers): id -> spec
+let providers = {};
+let currentProvider = "openai_compatible";
+
 // Token tracking per stage (thinking + content together, one timer per stage).
 // Live values are estimates (chars / TOK_DIVISOR); exact values arrive via the
 // "usage" event and replace them. The divisor is calibrated to the real
@@ -428,10 +432,12 @@ function applyState(s) {
   $("btnSaveTarget").disabled = !s.new_prompt;
   $("btnDownload").disabled = !s.new_prompt;
 
-  $("targetInfo").textContent = s.target_name
+  const ti = $("targetInfo");
+  ti.textContent = s.target_name
     ? `${s.target_name} — ${(s.current_prompt || "").length} chars` +
       (s.target_file ? ` — ${s.target_file}` : " (path unknown)")
     : "no prompt loaded";
+  ti.classList.toggle("missing", !(s.current_prompt || "").trim());
   $("targetPreview").textContent = s.current_prompt || "—";
 }
 
@@ -439,6 +445,13 @@ function applyState(s) {
 
 function connectEvents() {
   const es = new EventSource("/api/events");
+  es.onopen = async () => {
+    // (Re)connected: resync with the server so a terminal state published
+    // during a disconnect window (error/stopped/done) is never lost —
+    // otherwise the UI can stay on a stale "running" forever.
+    const s = await api("/api/state");
+    if (s) applyState(s);
+  };
   es.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -496,7 +509,7 @@ function buildSlots() {
       '<label class="wide">chat_template_kwargs ' +
       '<textarea id="slot_' + name + '_chat_template_kwargs" rows="2" ' +
       'placeholder=\'{"enable_thinking": false}\' spellcheck="false"></textarea></label>' +
-      '<p class="hint">Raw chat_template_kwargs (JSON). Merged last, so these values ' +
+      '<p class="hint" id="slot_' + name + '_ctk_hint">Raw chat_template_kwargs (JSON). Merged last, so these values ' +
       'win over the Thinking setting. Useful for model-specific flags.</p>' +
       '</details></details>';
   }
@@ -515,13 +528,6 @@ function buildSlots() {
 
 let serverModels = [];       // model ids reported by the router
 let effortOptions = ["default", "low", "medium", "high", "xhigh"];  // fallback
-
-async function loadEffortOptions() {
-  const r = await api("/api/reasoning_efforts");
-  if (r && Array.isArray(r.values) && r.values.length) {
-    effortOptions = r.values;
-  }
-}
 
 function modelOptionsHtml(selected) {
   const opts = new Set();
@@ -546,21 +552,114 @@ function fillModelSelects() {
 }
 
 function fillEffortSelects() {
+  const spec = providers[currentProvider];
+  const values = (spec && spec.efforts) || effortOptions;
   for (const name of SLOTS) {
     const sel = $("slot_" + name + "_reasoning_effort");
     if (!sel) continue;
     let html = "";
-    for (const v of effortOptions) {
+    for (const v of values) {
       html += '<option value="' + escapeAttr(v) + '">' +
         escapeHtml(v) + (v === "default" ? " (model default)" : "") + "</option>";
     }
     const configured = (cfg && cfg[name] && cfg[name].reasoning_effort) || "default";
-    if (!effortOptions.includes(configured)) {
+    if (!values.includes(configured)) {
       html += '<option value="' + escapeAttr(configured) + '">' +
         escapeHtml(configured) + "</option>";
     }
     sel.innerHTML = html;
     sel.value = configured;
+  }
+}
+
+/* ---------- provider handling ---------- */
+
+// Mapping of ModelSlot field -> input id suffix (used to show/hide fields).
+const PROVIDER_FIELD_SUFFIX = {
+  temperature: "_temperature",
+  top_k: "_top_k",
+  top_p: "_top_p",
+  min_p: "_min_p",
+  repeat_penalty: "_repeat_penalty",
+  presence_penalty: "_presence_penalty",
+  max_tokens: "_max_tokens",
+  thinking: "_thinking",
+  reasoning_effort: "_reasoning_effort",
+  chat_template_kwargs: "_chat_template_kwargs",
+};
+
+async function loadProviders() {
+  const r = await api("/api/providers");
+  if (!r || !Array.isArray(r.providers) || !r.providers.length) return false;
+  providers = {};
+  for (const p of r.providers) providers[p.id] = p;
+  const sel = $("cfgProvider");
+  sel.innerHTML = r.providers
+    .map((p) => '<option value="' + escapeAttr(p.id) + '">' +
+      escapeHtml(p.label) + "</option>")
+    .join("");
+  sel.value = (cfg && providers[cfg.provider]) ? cfg.provider : r.default;
+  currentProvider = sel.value;
+  return true;
+}
+
+function applyProvider() {
+  const spec = providers[currentProvider];
+  if (!spec) return;
+  const visible = new Set(spec.visible_fields);
+  for (const name of SLOTS) {
+    for (const f of Object.keys(PROVIDER_FIELD_SUFFIX)) {
+      const input = $("slot_" + name + PROVIDER_FIELD_SUFFIX[f]);
+      if (!input) continue;
+      const label = input.closest("label");
+      if (label) label.style.display = visible.has(f) ? "" : "none";
+      if (input.type !== "select-one") {
+        input.title = (spec.hints && spec.hints[f]) || "";
+      }
+    }
+    // thinking is a select: hint goes on the label
+    const thinkInput = $("slot_" + name + "_thinking");
+    if (thinkInput) {
+      const thinkLabel = thinkInput.closest("label");
+      if (thinkLabel) thinkLabel.title = (spec.hints && spec.hints.thinking) || "";
+    }
+    const ctkHint = $("slot_" + name + "_ctk_hint");
+    if (ctkHint) ctkHint.style.display = visible.has("chat_template_kwargs") ? "" : "none";
+  }
+  fillEffortSelects();
+  $("endpointHint").textContent = "default for " + spec.label + " — editable";
+  $("providerNotes").textContent = spec.notes || "";
+}
+
+async function onProviderChange() {
+  const newId = $("cfgProvider").value;
+  if (!providers[newId] || newId === currentProvider) return;
+  currentProvider = newId;
+  applyProvider();
+  // Ask the server to switch the provider: it restores THIS provider's
+  // stored endpoint, API key and model slots (per-provider settings). A
+  // plain {provider} payload is sent so a pending debounced save (which
+  // still carries the previous provider's endpoint/key in the fields)
+  // cannot overwrite the new provider's settings.
+  clearTimeout(saveTimer);
+  const saved = await api("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider: newId }),
+  });
+  if (saved) {
+    cfg = saved;
+    fillConfig();
+    refreshModels();
+    const ind = $("saveIndicator");
+    ind.textContent = "saved";
+    setTimeout(() => { ind.textContent = ""; }, 1500);
+  } else {
+    // The switch failed: roll the selector back to the server's provider.
+    const sel = $("cfgProvider");
+    sel.value = cfg && providers[cfg.provider] ? cfg.provider : currentProvider;
+    currentProvider = sel.value;
+    applyProvider();
   }
 }
 
@@ -600,6 +699,10 @@ function buildModes() {
 function fillConfig() {
   $("cfgEndpoint").value = cfg.endpoint || "";
   $("cfgApiKey").value = cfg.api_key || "";
+  $("cfgProvider").value =
+    providers[cfg.provider] ? cfg.provider : currentProvider;
+  currentProvider = $("cfgProvider").value;
+  applyProvider();
   $("cfgMode").value = cfg.mode || "OPTIMIZE";
   $("modeHint").textContent =
     (MODES.find((m) => m[0] === cfg.mode) || [null, ""])[1];
@@ -636,6 +739,7 @@ async function saveConfigNow() {
   clearTimeout(saveTimer);
   if (!cfg) return;  // config not loaded yet — skip
   const payload = {
+    provider: currentProvider,
     mode: $("cfgMode").value,
     seed: $("cfgSeed").value.trim(),
     analyze_reasoning: $("cfgAnalyzeReasoning").checked,
@@ -724,6 +828,19 @@ function bindPromptLoading() {
 /* ---------- cycle control ---------- */
 
 async function startCycle(action) {
+  // Pre-flight validation: give immediate, explicit feedback instead of
+  // letting the server flip to "running" and error out a moment later.
+  const s = runnerState || {};
+  if (!s.current_prompt || !s.current_prompt.trim()) {
+    toast("System prompt not loaded — load a prompt file first " +
+      "(Settings → Target prompt).", "err");
+    return;
+  }
+  if (cfg && cfg.mode !== "AUDIT" && !(cfg.test_case || "").trim()) {
+    toast("Test case is empty — Stages 2-3 need it. Fill it in Settings " +
+      "or use AUDIT mode.", "err");
+    return;
+  }
   await saveConfigNow(); // flush pending settings first
   const r = await api("/api/cycle/start", {
     method: "POST",
@@ -732,6 +849,13 @@ async function startCycle(action) {
   });
   if (!r) return;
   applyState(r);
+  // Defensive: the server sets status=running synchronously before
+  // returning, so the snapshot above already reflects it — make sure the
+  // buttons never show a stale state regardless of event ordering.
+  $("btnRun").disabled = true;
+  $("btnStop").disabled = false;
+  $("btnContinue").disabled = true;
+  $("btnReset").disabled = true;
   // The comment was consumed by this cycle: it is now cleared on the server
   // and in the field, so it is never auto-sent on the next "Continue".
   $("cfgComment").value = "";
@@ -741,7 +865,7 @@ function bindCycleButtons() {
   $("btnRun").onclick = () => startCycle("run");
   $("btnStop").onclick = () => {
     api("/api/cycle/stop", { method: "POST" });
-    toast("Stop requested — the current generation will finish its stream.", "warn");
+    toast("Stop requested — the current generation will be interrupted.", "warn");
   };
   $("btnContinue").onclick = () => {
     if (confirm("Start the next iteration?\n\nThe NEW prompt becomes the current prompt; " +
@@ -834,6 +958,7 @@ function bindSimpleFields() {
   $("btnModels").onclick = refreshModels;
   $("cfgEndpoint").addEventListener("input", scheduleConfigSave);
   $("cfgApiKey").addEventListener("input", scheduleConfigSave);
+  $("cfgProvider").addEventListener("change", onProviderChange);
   $("btnToggleKey").onclick = () => {
     const inp = $("cfgApiKey");
     const show = inp.type === "password";
@@ -853,7 +978,7 @@ function bindSimpleFields() {
   bindStage2Tabs();
 
   cfg = await api("/api/config");
-  await loadEffortOptions();
+  await loadProviders();
   if (cfg) fillConfig();
   const s = await api("/api/state");
   if (s) applyState(s);

@@ -1,11 +1,13 @@
-"""Prompt Forge — local web app for the 3-stage system-prompt improvement
-pipeline (llama.cpp OpenAI-compatible router).
+"""Prompt Forge — web app for the 3-stage system-prompt improvement
+pipeline (OpenAI-compatible routers, DeepSeek, OpenAI, Anthropic).
 
 Run:  python app.py  [or]  python app.py --port 8787
 
-The LLM endpoint / API key come from secrets.json (editable in the UI;
-env override: PROMPT_FORGE_ENDPOINT / PROMPT_FORGE_API_KEY); the specialist
-system prompts come from prompts/*.txt (not editable through the UI).
+The LLM endpoint / API key come from secrets.json per provider (editable in
+the UI; env override: PROMPT_FORGE_ENDPOINT / PROMPT_FORGE_API_KEY); the
+provider profile (default: openai_compatible) and the per-provider model
+slots come from config.json; the specialist system prompts come from
+prompts/*.txt (not editable through the UI).
 """
 
 from __future__ import annotations
@@ -29,10 +31,12 @@ from core.config import (
     MODE_HINTS,
     THINKING_OPTIONS,
     Config,
+    ModelSlot,
     save_secrets,
 )
 from core.llm_client import LLMError, list_models
 from core.pipeline import CycleRunner, list_history, read_history_file
+from core.providers import DEFAULT_PROVIDER, PROVIDERS, get_provider
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
@@ -40,7 +44,7 @@ STATIC_DIR = ROOT / "static"
 cfg = Config.load()
 runner = CycleRunner(cfg)
 
-app = FastAPI(title="Prompt Forge", version="1.1.0")
+app = FastAPI(title="Prompt Forge", version="1.3.1")
 
 
 # -- pages --------------------------------------------------------------------
@@ -54,17 +58,17 @@ async def index() -> FileResponse:
 # -- config -------------------------------------------------------------------
 
 
-def _sanitize_slot(value: Dict[str, Any]) -> Dict[str, Any]:
-    from core.config import ModelSlot
-
+def _sanitize_slot(value: Dict[str, Any], provider: str) -> Dict[str, Any]:
+    spec = get_provider(provider)
     valid = {f.name for f in fields(ModelSlot)}
     data = {k: v for k, v in value.items() if k in valid}
     if "thinking" in data and data["thinking"] not in THINKING_OPTIONS:
         data["thinking"] = "default"
     if "reasoning_effort" in data:
         effort = str(data["reasoning_effort"]).strip()
-        # Normalize: "model" (legacy), empty, or unknown → "default"
-        if effort not in EFFORT_OPTIONS:
+        # Normalize: "model" (legacy), empty, or a value the selected
+        # provider does not accept -> "default" (omitted from the request).
+        if effort not in spec.efforts:
             effort = EFFORT_DEFAULT
         data["reasoning_effort"] = effort
     for num_field in (
@@ -92,6 +96,14 @@ async def post_config(request: Request) -> Dict[str, Any]:
         raise HTTPException(400, f"Invalid mode: {data['mode']}")
     if "mode" in data:
         cfg.mode = data["mode"]
+    if "provider" in data:
+        new_provider = str(data["provider"]).strip()
+        if new_provider not in PROVIDERS:
+            raise HTTPException(400, f"Invalid provider: {new_provider}")
+        if new_provider != cfg.provider:
+            # Switching the provider restores its stored endpoint, API key
+            # and model slots (per-provider settings).
+            cfg.set_provider(new_provider)
     for key in ("seed", "test_case", "comment", "target_file"):
         if key in data:
             setattr(cfg, key, str(data[key]))
@@ -100,18 +112,22 @@ async def post_config(request: Request) -> Dict[str, Any]:
     for key in ("improver", "writer", "generator", "evaluator"):
         if isinstance(data.get(key), dict):
             merged = {**getattr(cfg, key).__dict__,
-                      **_sanitize_slot(data[key])}
-            setattr(cfg, key, type(getattr(cfg, key))(**merged))
+                      **_sanitize_slot(data[key], cfg.provider)}
+            cfg.store_slot(key, ModelSlot(**merged))
     if "response_language" in data:
         cfg.response_language = data["response_language"] if data["response_language"] in ("russian", "english") else "russian"
-    # endpoint / api_key are editable and persist to the gitignored
-    # secrets.json (never to config.json). Stage prompts stay file-managed.
+    # endpoint / api_key belong to the ACTIVE provider and persist to the
+    # gitignored secrets.json (never to config.json). Stage prompts stay
+    # file-managed.
     if "endpoint" in data or "api_key" in data:
+        entry = cfg.secrets_by_provider.setdefault(cfg.provider, {})
         if "endpoint" in data:
-            cfg.endpoint = str(data["endpoint"]).strip()
+            entry["endpoint"] = str(data["endpoint"]).strip()
         if "api_key" in data:
-            cfg.api_key = str(data["api_key"]).strip()
-        save_secrets(cfg.endpoint, cfg.api_key)
+            entry["api_key"] = str(data["api_key"]).strip()
+        cfg.endpoint = entry.get("endpoint", "").strip() or get_provider(cfg.provider).default_url
+        cfg.api_key = entry.get("api_key", "").strip()
+        save_secrets(cfg.secrets_by_provider)
     cfg.save()
     return cfg.to_dict()
 
@@ -119,10 +135,20 @@ async def post_config(request: Request) -> Dict[str, Any]:
 # -- server status ------------------------------------------------------------
 
 
+@app.get("/api/providers")
+async def providers_list() -> Dict[str, Any]:
+    """The provider registry (for the settings UI)."""
+    return {
+        "default": DEFAULT_PROVIDER,
+        "current": cfg.provider,
+        "providers": [PROVIDERS[p].to_dict() for p in PROVIDERS],
+    }
+
+
 @app.get("/api/server")
 async def server_status() -> Dict[str, Any]:
     try:
-        models = await list_models(cfg.endpoint, cfg.api_key)
+        models = await list_models(cfg.endpoint, cfg.api_key, cfg.provider)
         return {"ok": True, "endpoint": cfg.endpoint, "models": models,
                 "error": ""}
     except LLMError as exc:

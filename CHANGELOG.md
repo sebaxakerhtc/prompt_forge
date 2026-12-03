@@ -4,6 +4,152 @@ All notable changes to Prompt Forge. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.3.1] — 2026-12-03
+
+Explicit validation and error notification when the target system prompt is
+not loaded: Start no longer appears to run while the pipeline cannot proceed.
+
+### Added
+- Pre-start validation on the backend: `CycleRunner.start()` now rejects the
+  cycle **before** marking it `running` — HTTP 409 with a clear message if the
+  target system prompt is not loaded, or (in non-AUDIT modes) if the test case
+  is empty. The Start/Continue response is the failure itself, so the UI can
+  no longer be left in a `running` state with no feedback.
+- Client-side pre-flight checks: clicking Run/Continue without a loaded
+  target prompt (or with an empty test case in non-AUDIT modes) shows an
+  explicit toast (`System prompt not loaded — ...` / `Test case is empty —
+  ...`) before any request is sent.
+- SSE resync on (re)connect: `EventSource.onopen` now fetches
+  `GET /api/state` and applies it, so a terminal state (`error`/`stopped`/
+  `done`) published during a disconnect window is never lost — the UI can no
+  longer stay stuck on a stale `running`.
+- The target prompt indicator is highlighted in red (`no prompt loaded`)
+  while the target system prompt is missing.
+- e2e: start without a target prompt and start with an empty test case now
+  expect HTTP 409 with the matching message and an `idle` state afterwards.
+
+### Changed
+- App version bumped to `1.3.1`; UI cache bumped to `app.js?v=6`.
+
+## [1.3.0] — 2026-12-03
+
+Per-provider credentials and model profiles, plus Stop-button and
+restart-from-clean fixes.
+
+### Added
+- Per-provider connection settings: `secrets.json` now stores endpoint and
+  API key **per provider**
+  (`{"<provider_id>": {"endpoint": ..., "api_key": ...}}`). The legacy
+  single-pair format is migrated automatically into the block of the provider
+  guessed from the endpoint (one-time rewrite).
+- Per-provider model slots: `config.json` gained `slots_by_provider`; the
+  flat `improver`/`writer`/`generator`/`evaluator` keys remain and always
+  mirror the active provider's block (back-compat). Legacy flat slots are
+  migrated into the active provider's block on load.
+- `Config.set_provider()` — switching the provider restores its stored
+  endpoint, API key, and model slots. A provider without stored slots keeps
+  the current values instead of resetting to defaults.
+- `POST /api/config` accepts a `{provider: X}` switch payload and now stores
+  endpoint / API key into the active provider's secrets block; the response
+  carries only the active provider's connection (other providers' keys never
+  reach the browser).
+- Front-end: changing the Provider dropdown sends only the switch (pending
+  debounced saves are cancelled), then refills the whole settings form from
+  the server response and refreshes the model lists. On failure the selector
+  rolls back to the server's provider.
+- `secrets.example.json` updated to the per-provider format.
+- e2e: provider A → B → A round-trip checks (no cross-provider leakage, no
+  secrets in `config.json` after switches), `config.json`/`secrets.json`
+  backup + restore around the run, "start response already `running`" and
+  "re-run starts clean" checks.
+
+### Changed
+- `Config.load()` applies the `PROMPT_FORGE_ENDPOINT` / `PROMPT_FORGE_API_KEY`
+  env overrides to the **active provider** and remembers them in its secrets
+  block (test scripts keep working).
+- The Connection card hint explains that endpoint/key are stored per provider
+  in `secrets.json` and models/parameters per provider in `config.json`.
+- App version bumped to `1.3.0`; UI cache bumped to `app.js?v=5`.
+
+### Fixed
+- **Stop button** was disabled for the whole Stage 1: `POST /api/cycle/start`
+  returned a snapshot taken *before* the run task set `status` to `running`,
+  so the browser could apply a stale snapshot over the SSE `running` event.
+  The runner now sets `status = "running"` and publishes state synchronously
+  in `start()` before `asyncio.create_task`, and the UI additionally forces
+  the button state on Start click — Stop is immediately usable.
+- **Stop during prefill**: `chat_stream` raced the stream task against the
+  stop event (`asyncio.wait`), so Stop now cancels the in-flight HTTP request
+  even before the first token arrives (long prefill on local models); the
+  Stop toast wording was updated to match.
+- **Restart after Stop/error/done appended to old output**: `start("run")`
+  now calls `reset_stages()` first, so a fresh run clears stage content,
+  reasoning, new prompt, change log, parse status, and the error banner
+  instead of continuing the previous run's text.
+
+## [1.2.0] — 2026-12-03
+
+Explicit LLM provider support. `openai_compatible` (local llama.cpp) remains
+the default. Note: this project was originally built for local inference —
+**llama.cpp** and **DeepSeek** are the tested paths; `openai` and `anthropic`
+are implemented from their API documentation and covered by request-building
+unit checks, but have not been live-verified.
+
+### Added
+- `core/providers.py` — the single provider registry: `openai_compatible`,
+  `deepseek`, `openai`, `anthropic`. Each entry defines the API format
+  (OpenAI Chat Completions vs Anthropic Messages), the default endpoint,
+  max-output cap, the slot fields visible in the UI, the allowed
+  `reasoning_effort` values, endpoint hints, and provider notes.
+- `GET /api/providers` endpoint — serves the registry (UI-facing subset) to
+  the front-end.
+- `Config.provider` (default `openai_compatible`), persisted to
+  `config.json`. Legacy configs without the field are migrated automatically
+  by guessing the provider from the endpoint hostname (e.g.
+  `api.deepseek.com` → `deepseek`), and the result is persisted back.
+- Provider-aware request builders and separate SSE stream consumers in
+  `llm_client.py`:
+  - OpenAI-format: thinking sent as `chat_template_kwargs`
+    (`openai_compatible`) or a native parameter (`deepseek`);
+    reasoning-model families (`o1/o3/o4/gpt-5…`) get sampling params that
+    they reject stripped automatically.
+  - Anthropic: native `/v1/messages` (system extracted into its own field,
+    mandatory `max_tokens`, `thinking.type`/`thinking_budget` derived from the
+    slot settings), with a typed SSE event parser
+    (`message_start` / `content_block_start|delta` / `message_delta` …).
+- Provider field in the Connection card with endpoint hint, auto-fill of the
+  default endpoint on provider switch (only when the endpoint is empty or
+  still the previous provider's default), and provider-specific notes.
+- `provider` recorded in every iteration's `metadata.json`.
+- `POST /api/config` now validates the provider and sanitizes
+  `reasoning_effort` against the selected provider's allowed values.
+
+### Changed
+- Reasoning-effort list is per-provider: llama.cpp keeps
+  `default/low/medium/high/xhigh/max`; OpenAI and Anthropic get
+  `default/low/medium/high`. The slot dropdown is rebuilt on provider switch;
+  stored values outside the new list fall back to `default`.
+- `ModelSlot.sampling_params()` is provider-neutral; the raw `thinking`
+  (`default`/`off`/`on`) setting is translated per provider instead of leaking
+  unsupported values into the wire format.
+- `analyze_reasoning` is provider-aware: llama.cpp enables
+  `chat_template_kwargs.enable_thinking`, DeepSeek/Anthropic use native
+  thinking control, OpenAI reasoning models think automatically.
+- `llm_client.list_models()` sends provider-specific auth headers
+  (Anthropic: `x-api-key` + `anthropic-version`, no `Bearer`).
+- HTTP error mapping for 400/401/403/404/413 now includes actionable hints.
+- The app is no longer "local only" in the docs: `README.md` / `README-en.md`
+  gained an "LLM providers" section with a status table and a note that only
+  `llama.cpp` and `DeepSeek` are tested.
+- App version bumped to `1.2.0`; UI cache bumped to `app.js?v=4`.
+
+### Removed
+- The old endpoint-heuristic provider guessing from `llm_client.py` (replaced
+  by the explicit registry). The static `/api/reasoning_efforts` endpoint is
+  kept for backward compatibility (the e2e suite still tests it), but the
+  settings UI now takes per-provider effort lists from `/api/providers`
+  instead.
+
 ## [1.1.0] — 2026-12-02
 
 First public release.

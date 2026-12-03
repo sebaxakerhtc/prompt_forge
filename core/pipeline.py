@@ -160,14 +160,41 @@ class CycleRunner:
         st = self.state
         if st.status == "running":
             raise RuntimeError("A cycle is already running.")
+        # Pre-start validation: fail fast with a clear message (the
+        # /api/cycle/start endpoint maps RuntimeError to HTTP 409, which the
+        # UI toasts) instead of flipping the state to "running" and erroring
+        # out a fraction of a second later — in that case the only UI
+        # feedback was a SSE state event that could be lost during a
+        # reconnect, leaving the button stuck on "running".
+        if not st.current_prompt.strip():
+            raise RuntimeError(
+                "System prompt not loaded. Load a prompt file first "
+                "(Settings -> Target prompt)."
+            )
+        if self.cfg.mode != "AUDIT" and not self.cfg.test_case.strip():
+            raise RuntimeError(
+                "Test case is empty. Stages 2-3 need it - fill it in Settings "
+                "or switch the mode to AUDIT."
+            )
         if action == "continue":
             self._prepare_continue()
+        else:
+            # Fresh run: clear the previous run's answers/reasoning so the new
+            # cycle starts from a clean slate (after Stop/error, the old text
+            # would otherwise be kept and the new answer appended to it).
+            st.reset_stages()
         # The user comment is one-shot: capture it for this cycle, then clear it
         # from config (and persist) so it is never auto-sent on the next
         # "Continue". It stays in self._active_comment for this run.
         self._active_comment = self.cfg.comment
         self.cfg.comment = ""
         self.cfg.save()
+        # Mark the cycle as running (and broadcast it) BEFORE the task starts:
+        # the /api/cycle/start HTTP response must already carry status=running,
+        # otherwise the UI applies a stale snapshot and the Stop button stays
+        # disabled until the next stage event (the whole of Stage 1).
+        st.status = "running"
+        self.publish({"event": "state", "data": self.snapshot()})
         self._task = asyncio.create_task(self._guarded_run())
 
     def _prepare_continue(self) -> None:
@@ -211,8 +238,12 @@ class CycleRunner:
             self._mark_running_stages(st)
         except LLMError as exc:
             st.status = "error"
-            st.error = exc.message
-            self._mark_running_stages(st, exc.message)
+            st.error = (
+                exc.message
+                if not exc.detail
+                else f"{exc.message}; detail: {exc.detail}"
+            )
+            self._mark_running_stages(st, st.error)
         except ExceptionGroup as eg:  # noqa: BLE001
             raise _unwrap_group(eg) from None
         except RuntimeError as exc:
@@ -253,6 +284,7 @@ class CycleRunner:
         result = await chat_stream(
             self.cfg.endpoint,
             self.cfg.api_key,
+            self.cfg.provider,
             slot.model,
             messages,
             params,
@@ -340,7 +372,13 @@ class CycleRunner:
         def gen_params() -> Dict[str, Any]:
             p = cfg.generator.sampling_params()
             if cfg.analyze_reasoning:
-                p.setdefault("chat_template_kwargs", {})["enable_thinking"] = True
+                if cfg.provider == "openai_compatible":
+                    # llama.cpp: thinking is a chat template flag.
+                    p.setdefault("chat_template_kwargs", {})["enable_thinking"] = True
+                elif cfg.provider in ("deepseek", "anthropic"):
+                    # Native thinking toggle (both providers: on by default).
+                    p["thinking"] = "on"
+                # openai: reasoning models think automatically, nothing to set
             if seed is not None:
                 p["seed"] = seed
             return p
@@ -370,6 +408,7 @@ class CycleRunner:
                     chat_stream(
                         cfg.endpoint,
                         cfg.api_key,
+                        cfg.provider,
                         cfg.generator.model,
                         gen_old,
                         gen_params(),
@@ -381,6 +420,7 @@ class CycleRunner:
                     chat_stream(
                         cfg.endpoint,
                         cfg.api_key,
+                        cfg.provider,
                         cfg.generator.model,
                         gen_new,
                         gen_params(),
@@ -468,6 +508,7 @@ class CycleRunner:
             "mode": st.mode,
             "status": st.status,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "provider": self.cfg.provider,
             "endpoint": self.cfg.endpoint,
             "models": {
                 "improver": self.cfg.improver.model,

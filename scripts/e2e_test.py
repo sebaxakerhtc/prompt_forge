@@ -2,7 +2,8 @@
 
 Self-contained: starts the mock router and the app itself (with the
 PROMPT_FORGE_ENDPOINT / PROMPT_FORGE_API_KEY env overrides pointed at the
-mock), runs the checks, stops both processes and restores config.json.
+mock), runs the checks, stops both processes and restores config.json and
+secrets.json.
 
 Usage:  python scripts/e2e_test.py
 """
@@ -27,6 +28,7 @@ PASS = 0
 FAIL = 0
 
 ORIGINAL_CONFIG = None
+ORIGINAL_SECRETS = None
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -102,10 +104,13 @@ def run_iteration_checks(st: dict) -> None:
           and "ВЕРДИКТ" in st["stage3"]["content"])
 
 def main() -> int:
-    global ORIGINAL_CONFIG
+    global ORIGINAL_CONFIG, ORIGINAL_SECRETS
     config_path = ROOT / "config.json"
+    secrets_path = ROOT / "secrets.json"
     ORIGINAL_CONFIG = config_path.read_text(encoding="utf-8") \
         if config_path.exists() else ""
+    ORIGINAL_SECRETS = secrets_path.read_text(encoding="utf-8") \
+        if secrets_path.exists() else None
 
     env = dict(os.environ)
     env["PROMPT_FORGE_ENDPOINT"] = f"http://127.0.0.1:{MOCK_PORT}"
@@ -132,8 +137,13 @@ def main() -> int:
               srv.get("ok") and "mock-model" in srv.get("models", []),
               str(srv.get("error", "")))
 
-        # ---- configure for the mock router (no endpoint/api_key: file-managed) ----
+        # ---- configure for the mock router ----
+        # provider + endpoint + api_key are persisted per provider (the
+        # openai_compatible block in secrets.json).
         payload = {
+            "provider": "openai_compatible",
+            "endpoint": f"http://127.0.0.1:{MOCK_PORT}",
+            "api_key": "test-key",
             "mode": "OPTIMIZE",
             "seed": "7",
             "test_case": "Plan a dinner for two guests.",
@@ -156,7 +166,54 @@ def main() -> int:
         cfg_raw = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
         cfg_obj = json.loads(cfg_raw) if cfg_raw.strip() else {}
         check("config.json has no secrets",
-              "endpoint" not in cfg_obj and "api_key" not in cfg_obj,
+              "endpoint" not in cfg_obj and "api_key" not in cfg_obj
+              and "secrets_by_provider" not in cfg_obj,
+              str(sorted(cfg_obj)))
+
+        # ---- per-provider credentials + slots (1.3.0) ----
+        # Give the deepseek provider its own endpoint / api_key and a
+        # different model slot, then switch back and forth to make sure
+        # settings never leak across providers.
+        status, cfg_ds = req("POST", "/api/config", {
+            "provider": "deepseek",
+            "endpoint": "https://api.deepseek.com",
+            "api_key": "test-deepseek-key",
+            "improver": {"model": "ds-model", "max_tokens": 2048},
+        })
+        check("provider switch accepted",
+              status == 200 and cfg_ds.get("provider") == "deepseek",
+              str(status))
+        check("deepseek endpoint/key stored per provider",
+              cfg_ds.get("endpoint") == "https://api.deepseek.com"
+              and cfg_ds.get("api_key") == "test-deepseek-key")
+        # Switching back must restore the openai_compatible settings untouched.
+        status, cfg_back = req("POST", "/api/config",
+                               {"provider": "openai_compatible"})
+        check("switch back restores provider settings",
+              status == 200
+              and cfg_back.get("endpoint") == f"http://127.0.0.1:{MOCK_PORT}"
+              and cfg_back.get("api_key") == "test-key"
+              and cfg_back["improver"]["model"] == "mock-model",
+              str({k: cfg_back.get(k) for k in
+                   ("endpoint", "api_key", "improver")}))
+        # The deepseek block is intact after switching away...
+        status, cfg_ds2 = req("POST", "/api/config", {"provider": "deepseek"})
+        check("deepseek slots kept after switching away",
+              cfg_ds2.get("provider") == "deepseek"
+              and cfg_ds2["improver"]["model"] == "ds-model"
+              and cfg_ds2.get("api_key") == "test-deepseek-key")
+        # ...and back to the mock provider for the rest of the test.
+        status, cfg_final = req("POST", "/api/config",
+                                {"provider": "openai_compatible"})
+        check("back on the mock provider",
+              cfg_final["improver"]["model"] == "mock-model"
+              and cfg_final.get("endpoint") == f"http://127.0.0.1:{MOCK_PORT}")
+        # No provider's secrets may end up in config.json after the switches.
+        cfg_raw = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        cfg_obj = json.loads(cfg_raw) if cfg_raw.strip() else {}
+        check("config.json still has no secrets after switches",
+              "endpoint" not in cfg_obj and "api_key" not in cfg_obj
+              and "secrets_by_provider" not in cfg_obj,
               str(sorted(cfg_obj)))
 
         status, srv = req("GET", "/api/server")
@@ -171,6 +228,16 @@ def main() -> int:
               and "xhigh" in efforts.get("values", [])
               and efforts.get("default") == "default", str(efforts))
 
+        # ---- pre-start validation (1.3.1): no target prompt -> 409, fail fast ----
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("start without target prompt rejected (409)",
+              status == 409
+              and "System prompt not loaded" in str(st.get("detail", "")),
+              f"{status} {str(st)[:80]}")
+        _, st = req("GET", "/api/state")
+        check("state stays idle after rejected start",
+              st.get("status") == "idle", str(st.get("status")))
+
         prompt_file = Path(tempfile.gettempdir()) / "pf_e2e_prompt.txt"
         prompt_file.write_text(
             "You are a test planner. Be vague.", encoding="utf-8")
@@ -178,9 +245,22 @@ def main() -> int:
         check("prompt loaded", "test planner" in st.get("current_prompt", ""),
               str(status))
 
+        # ---- pre-start validation (1.3.1): empty test case -> 409 ----
+        req("POST", "/api/config", {"test_case": ""})
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("start with empty test case rejected (409)",
+              status == 409
+              and "Test case is empty" in str(st.get("detail", "")),
+              f"{status} {str(st)[:80]}")
+        status, _ = req("POST", "/api/config",
+                        {"test_case": "Plan a dinner for two guests."})
+        check("test case restored", status == 200, str(status))
+
         # ---- iteration 1 ----
-        status, _ = req("POST", "/api/cycle/start", {"action": "run"})
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
         check("run accepted", status == 200, str(status))
+        check("start response already running (Stop is immediately usable)",
+              st.get("status") == "running", str(st.get("status")))
         st = wait_done()
         check("iteration 1 done", st.get("status") == "done", st.get("error", ""))
         run_iteration_checks(st)
@@ -219,6 +299,20 @@ def main() -> int:
         _, hist = req("GET", "/api/history")
         names = [i["name"] for i in hist["iterations"]]
         check("iteration_002 saved", "iteration_002" in names, str(names))
+
+        # ---- fresh run after done: previous answers must be cleared ----
+        status, st = req("POST", "/api/cycle/start", {"action": "run"})
+        check("re-run accepted", status == 200, str(status))
+        check("re-run starts clean (previous answers cleared)",
+              st.get("status") == "running"
+              and st["stage1"]["content"] == ""
+              and st["stage1"]["reasoning"] == ""
+              and st["new_prompt"] == "",
+              str({k: st.get(k) for k in ("status", "new_prompt")}))
+        st = wait_done()
+        check("re-run finished", st.get("status") == "done",
+              st.get("error", ""))
+        run_iteration_checks(st)
     finally:
         app.terminate()
         mock.terminate()
@@ -230,9 +324,14 @@ def main() -> int:
             mock.wait(timeout=5)
         except subprocess.TimeoutExpired:
             mock.kill()
-        # restore the user's config (the test overwrote the slots)
+        # restore the user's config + secrets (the test overwrote both)
         if ORIGINAL_CONFIG is not None:
             config_path.write_text(ORIGINAL_CONFIG, encoding="utf-8")
+        if ORIGINAL_SECRETS is None:
+            if secrets_path.exists():
+                secrets_path.unlink()
+        else:
+            secrets_path.write_text(ORIGINAL_SECRETS, encoding="utf-8")
 
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0

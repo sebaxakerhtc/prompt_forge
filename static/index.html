@@ -43,8 +43,15 @@
 
     <section class="card">
       <h2 class="card-title">Connection</h2>
-      <p class="hint">LLM router (OpenAI-compatible). Saved to <code>secrets.json</code> (gitignored):</p>
+      <p class="hint">LLM provider + endpoint. Endpoint and API key are stored
+        <b>per provider</b> in <code>secrets.json</code> (gitignored), and each
+        provider keeps its own models/parameters in <code>config.json</code> —
+        switching the provider restores its previous settings:</p>
+      <label>Provider
+        <select id="cfgProvider"></select>
+      </label>
       <label>Endpoint
+        <span class="hint inline" id="endpointHint"></span>
         <input type="text" id="cfgEndpoint" placeholder="http://127.0.0.1:9931" spellcheck="false" />
       </label>
       <label>API key
@@ -58,6 +65,7 @@
         <button class="btn small" id="btnModels">Refresh models</button>
         <span class="hint" id="modelsHint"></span>
       </div>
+      <p class="hint" id="providerNotes"></p>
     </section>
 
     <section class="card">
@@ -238,7 +246,7 @@
 </main>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=3"></script>
+<script src="/static/app.js?v=6"></script>
 </body>
 </html>
 
