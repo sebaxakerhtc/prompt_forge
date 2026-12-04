@@ -44,7 +44,7 @@ STATIC_DIR = ROOT / "static"
 cfg = Config.load()
 runner = CycleRunner(cfg)
 
-app = FastAPI(title="Prompt Forge", version="1.5.0")
+app = FastAPI(title="Prompt Forge", version="1.5.1")
 
 
 # -- pages --------------------------------------------------------------------
@@ -118,6 +118,20 @@ async def post_config(request: Request) -> Dict[str, Any]:
             cfg.loop_cycles = 5
     if "rules" in data:
         cfg.rules = str(data["rules"])
+    if "length_limit_enabled" in data:
+        cfg.length_limit_enabled = bool(data["length_limit_enabled"])
+    if "length_limit" in data:
+        try:
+            cfg.length_limit = max(0, int(data["length_limit"] or 0))
+        except (TypeError, ValueError):
+            cfg.length_limit = 0
+    # The limit is either off or a positive number of characters.
+    if cfg.length_limit_enabled and cfg.length_limit <= 0:
+        raise HTTPException(
+            400,
+            "Length limit is enabled but no limit value is set — enter a "
+            "positive number of characters (or uncheck 'Limit prompt length').",
+        )
     for key in ("improver", "writer", "generator", "evaluator"):
         if isinstance(data.get(key), dict):
             merged = {**getattr(cfg, key).__dict__,

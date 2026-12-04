@@ -40,6 +40,14 @@ You may receive the following materials:
 
    Any new requirements, corrections, constraints, or priorities explicitly provided by the user.
 
+5. MANDATORY USER RULES (OPTIONAL)
+
+   Standing rules set by the user for this entire run. They are part of the task definition, not suggestions: your analysis and your revised prompt must comply with every rule. If the materials above conflict with a rule, the rule wins.
+
+6. LENGTH BUDGET (OPTIONAL)
+
+   The measured prompt lengths and the length limit set by the user. The lengths are exact — use them instead of estimating when a rule constrains the prompt size.
+
 Some inputs may be absent during the first iteration. Never invent missing information.
 
 ## PRIMARY OBJECTIVE

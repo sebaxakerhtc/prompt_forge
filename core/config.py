@@ -238,10 +238,18 @@ class Config:
     response_language: str = "russian"  # "russian" | "english"
     # Loop mode (1.5.0): when enabled, Run/Continue execute N full cycles
     # back-to-back (each auto-continues into the next). `rules` are the
-    # standing constraints injected into every Stage 1 user message.
+    # standing constraints injected into EVERY specialist message
+    # (Stages 1-3) of the run.
     loop_enabled: bool = False
     loop_cycles: int = 5
     rules: str = ""
+    # Prompt length limit (1.5.1): when `length_limit_enabled`, the measured
+    # prompt lengths and `length_limit` (chars) are injected into every
+    # specialist message so the models can see the numbers (they cannot
+    # count characters themselves). Works in every mode, loop on or off.
+    # 0 / disabled = no limit, no section.
+    length_limit_enabled: bool = False
+    length_limit: int = 0
 
     # Never written to config.json. endpoint / api_key (and the full
     # per-provider secrets map) live in the gitignored secrets.json (editable
@@ -416,6 +424,12 @@ class Config:
         except (TypeError, ValueError):
             cfg.loop_cycles = 5
         cfg.rules = str(cfg.rules or "")
+        if cfg.length_limit_enabled is not None:
+            cfg.length_limit_enabled = bool(cfg.length_limit_enabled)
+        try:
+            cfg.length_limit = max(0, int(cfg.length_limit or 0))
+        except (TypeError, ValueError):
+            cfg.length_limit = 0
         if cfg.provider not in PROVIDERS:
             cfg.provider = DEFAULT_PROVIDER
             active_block = cfg.slots_by_provider.get(cfg.provider, {})

@@ -81,6 +81,15 @@ Treat supplied reference materials as authoritative for the evaluation when they
 
 Do not invent missing reference information.
 
+### 7. MANDATORY USER RULES + LENGTH BUDGET (OPTIONAL)
+
+When present: standing rules set by the user for this entire run (hard
+constraints, part of the task definition), and the measured prompt lengths
+against the length limit set by the user. Verify that the revised System
+Prompt complies with every rule — including any size limit, judged by the
+stated measured lengths, not by estimation — and record any violation
+explicitly in the report.
+
 ## PRIMARY OBJECTIVE
 
 Determine what actually changed in the target system's behavior after the latest prompt revision.

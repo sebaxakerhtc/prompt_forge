@@ -4,6 +4,54 @@ All notable changes to Prompt Forge. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.5.1] — 2026-12-04
+
+Loop rules now reach every specialist (Stages 1–3) as mandatory task
+constraints, and the models can see the measured prompt lengths via the new
+optional length-limit setting.
+
+### Added
+- **Prompt length limit** (Settings → Cycle → "Limit prompt length" +
+  "Limit (chars)"): when enabled (a positive value is required, otherwise the
+  server rejects the config with 400), every specialist user message
+  (Stages 1–3) carries a `LENGTH BUDGET (MEASURED)` section with the exact
+  prompt lengths and the user limit — Stage 1 sees the current prompt length,
+  Stage 2 sees the current prompt + Stage 1 proposal lengths, Stage 3 sees
+  the finalized prompt length. Models cannot count characters themselves, so
+  the numbers are measured and stated explicitly. Works in every mode, loop
+  on or off. No truncation, no cycle stop on violation. Config fields:
+  `length_limit_enabled`, `length_limit`; the effective limit is recorded in
+  `metadata.json` (`length_limit`).
+- **Saved specialist messages**: each iteration now also stores the exact
+  user messages sent to the LLM — `stage1_message.md`, `stage2_message.md`,
+  `stage3_message.md` — so the rules / length budget / audit findings the
+  specialists actually received are verifiable after the run.
+- The specialist system prompts (`prompts/*.txt`) document the new optional
+  inputs: MANDATORY USER RULES and LENGTH BUDGET.
+
+### Changed
+- **Loop rules now reach every specialist**: the rules section (renamed
+  `LOOP RULES` → `MANDATORY USER RULES (HARD CONSTRAINTS, PART OF THE TASK)`,
+  reworded as generic mandatory task constraints) is injected into the Stage
+  1, Stage 2 and Stage 3 user messages of every cycle. Previously only Stage
+  1 saw the rules — the Writer (Stage 2), which produces the final prompt,
+  finalized it without knowing about them, and the Evaluator (Stage 3) could
+  not verify rule compliance.
+- The Stage 1 start log line now also prints the effective `length_limit`.
+
+### Fixed
+- A finalized prompt could silently violate the user's loop rules (observed
+  in a 10-cycle run: the prompt grew from ~30k to ~58k chars against a "keep
+  prompt under 40k chars" rule) because the rules never reached Stage 2
+  (Writer) and Stage 3 (Evaluator). All three specialists now receive the
+  rules, and the length budget gives them the exact measured numbers.
+
+e2e: +10 checks (rules + length budget in Stage 2/3 messages, plain messages
+without them, 400 on limit enabled without value, limit saved, `length_limit`
+in metadata, saved `stage1_message.md` carries rules + budget, three new
+artifacts in the expected file list). App version bumped to `1.5.1`; UI cache
+bumped to `app.js?v=9`.
+
 ## [1.5.0] — 2026-12-03
 
 Automatic N-cycle looping with shared loop rules, visible audit-to-Stage-1

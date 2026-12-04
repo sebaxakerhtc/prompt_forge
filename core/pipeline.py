@@ -100,8 +100,11 @@ class CycleState:
     # already finished. loop_total == 0 means "no loop" (single cycle).
     loop_total: int = 0
     loop_done: int = 0
-    # Standing rules injected into every Stage 1 message of this run.
+    # Standing rules injected into every specialist message of this run
+    # (Stages 1-3; 1.5.1 — previously Stage 1 only).
     rules: str = ""
+    # Effective prompt length limit for this run in chars (0 = none, 1.5.1).
+    length_limit: int = 0
     status: str = "idle"  # idle | running | done | error | stopped
     error: str = ""
     last_run_at: str = ""
@@ -128,6 +131,10 @@ class CycleRunner:
         self.cfg = cfg
         self.state = CycleState()
         self._active_comment: str = ""
+        # Exact user messages sent to the LLM this cycle (saved as
+        # stageN_message.md artifacts, 1.5.1) — what the specialists
+        # actually received (rules, length budget, audit findings).
+        self._stage_messages: Dict[str, str] = {}
         self.stop_event = asyncio.Event()
         self._subscribers: set = set()
         self._task: Optional[asyncio.Task] = None
@@ -233,6 +240,12 @@ class CycleRunner:
         st.loop_done = 0
         st.loop_total = max(1, self.cfg.loop_cycles) if self.cfg.loop_enabled else 0
         st.rules = self.cfg.rules if self.cfg.loop_enabled else ""
+        # Length limit (1.5.1): effective limit for this run (0 = off). It is
+        # independent of the loop — it works in every mode.
+        st.length_limit = (
+            self.cfg.length_limit if self.cfg.length_limit_enabled else 0
+        )
+        self._stage_messages = {}
         self._saved_iteration = None
         # Mark the cycle as running (and broadcast it) BEFORE the task starts:
         # the /api/cycle/start HTTP response must already carry status=running,
@@ -402,7 +415,7 @@ class CycleRunner:
             f"[stage1] mode={cfg.mode} comment={len(self._active_comment)} "
             f"prompt={len(st.current_prompt)} report={len(st.eval_report)} "
             f"changelog={len(st.prev_changelog)} audit={len(st.audit_report)} "
-            f"rules={len(st.rules)}"
+            f"rules={len(st.rules)} length_limit={st.length_limit}"
         )
 
         def add_token_warning(text: str) -> None:
@@ -414,20 +427,20 @@ class CycleRunner:
 
         # ---- Stage 1: specialist analysis + full revised prompt ----
         lang = LANG_DIRECTIVES.get(cfg.response_language, LANG_DIRECTIVES["russian"])
+        s1_user = stage1_user_message(
+            cfg.mode,
+            self._active_comment,
+            st.current_prompt,
+            st.eval_report,
+            st.prev_changelog,
+            st.audit_report,
+            st.rules,
+            st.length_limit,
+        )
+        self._stage_messages["stage1"] = s1_user
         s1_messages = [
             {"role": "system", "content": cfg.stage1_system_prompt + lang},
-            {
-                "role": "user",
-                "content": stage1_user_message(
-                    cfg.mode,
-                    self._active_comment,
-                    st.current_prompt,
-                    st.eval_report,
-                    st.prev_changelog,
-                    st.audit_report,
-                    st.rules,
-                ),
-            },
+            {"role": "user", "content": s1_user},
         ]
         s1 = await self._chat("improver", s1_messages, cfg.improver.sampling_params(), "stage1")
         st.stage1.content = s1.content
@@ -455,9 +468,16 @@ class CycleRunner:
             return
 
         # ---- Stage 2: audit & finalization ----
+        # Stage 2 sees the mandatory user rules and the measured length
+        # budget too (1.5.1): the Writer finalizes the prompt, so it must
+        # comply with the run's constraints, not only Stage 1's.
+        s2_user = stage2_user_message(
+            st.current_prompt, s1.content, st.rules, st.length_limit
+        )
+        self._stage_messages["stage2"] = s2_user
         s2_messages = [
             {"role": "system", "content": cfg.stage2_system_prompt + lang},
-            {"role": "user", "content": stage2_user_message(st.current_prompt, s1.content)},
+            {"role": "user", "content": s2_user},
         ]
         s2 = await self._chat("writer", s2_messages, cfg.writer.sampling_params(), "stage2")
         st.stage2.content = s2.content
@@ -599,19 +619,23 @@ class CycleRunner:
         s3_sys = cfg.stage3_system_prompt + lang
         if cfg.analyze_reasoning:
             s3_sys = s3_sys + REASONING_ANALYSIS_EXTENSION
+        # The evaluator also sees the rules and the measured length of the
+        # finalized prompt (1.5.1), so it can verify rule compliance.
+        s3_user = stage3_user_message(
+            cfg.test_case,
+            old_res.content,
+            new_res.content,
+            st.changelog,
+            old_res.reasoning if cfg.analyze_reasoning else None,
+            new_res.reasoning if cfg.analyze_reasoning else None,
+            st.rules,
+            st.length_limit,
+            len(st.new_prompt),
+        )
+        self._stage_messages["stage3"] = s3_user
         s3_messages = [
             {"role": "system", "content": s3_sys},
-            {
-                "role": "user",
-                "content": stage3_user_message(
-                    cfg.test_case,
-                    old_res.content,
-                    new_res.content,
-                    st.changelog,
-                    old_res.reasoning if cfg.analyze_reasoning else None,
-                    new_res.reasoning if cfg.analyze_reasoning else None,
-                ),
-            },
+            {"role": "user", "content": s3_user},
         ]
         s3 = await self._chat(
             "evaluator", s3_messages, cfg.evaluator.sampling_params(), "stage3"
@@ -657,6 +681,11 @@ class CycleRunner:
         write("plan_new_reasoning.txt", st.plan_new.reasoning)
         write("report.md", st.stage3.content)
         write("report_reasoning.txt", st.stage3.reasoning)
+        # The exact user messages the specialists received (1.5.1) — the
+        # rules / length budget / audit findings are verifiable after the run.
+        write("stage1_message.md", self._stage_messages.get("stage1", ""))
+        write("stage2_message.md", self._stage_messages.get("stage2", ""))
+        write("stage3_message.md", self._stage_messages.get("stage3", ""))
         meta = {
             "iteration": st.iteration,
             "mode": st.mode,
@@ -678,6 +707,7 @@ class CycleRunner:
             "comment": self._active_comment,
             "loop": {"total": st.loop_total, "done": st.loop_done},
             "rules": st.rules,
+            "length_limit": st.length_limit,
             "token_warning": st.token_warning,
             "char_counts": {
                 "current_prompt": len(st.current_prompt),

@@ -3,9 +3,13 @@
 The structure mirrors the original ComfyUI workflow wiring:
 - Stage 1: mode + user comment + current prompt + Stage 3 report + change log
 - Stage 2: current prompt + Stage 1 candidate answer
-- Generators: system = prompt version, user = test case
+- Generators: system = prompt version, user = test case (plain: the
+  generators are the tested object, not specialists — no rules/budget)
 - Stage 3: OLD output + NEW output + test case + change log
   (+ optional reasoning traces when the operator enabled the analysis)
+Stages 1-3 also receive the optional MANDATORY USER RULES section and the
+optional LENGTH BUDGET section (measured prompt lengths + the user limit)
+whenever the operator configured them.
 """
 
 from __future__ import annotations
@@ -47,6 +51,52 @@ For each trace and for the comparison between them, identify:
 """
 
 
+def mandatory_rules_section(rules: str) -> str:
+    """Standing user rules for the whole run ("" when there are none).
+
+    Injected into the user message of EVERY specialist (Stages 1-3) of the
+    run: the rules are part of the task definition, not suggestions.
+    """
+    rules = (rules or "").strip()
+    if not rules:
+        return ""
+    return (
+        "=== MANDATORY USER RULES (HARD CONSTRAINTS, PART OF THE TASK) ===\n"
+        "These standing rules were set by the user for this entire run. "
+        "They are part of the task definition, not suggestions, and they "
+        "apply to EVERY iteration of this run.\n"
+        "If anything else you receive (the current system prompt, the "
+        "Stage 1 candidate, the previous change log, the previous audit "
+        "findings) conflicts with a rule, the rule wins.\n"
+        "Apply every rule in your analysis and in the prompt you produce."
+        f"\n{rules}\n"
+        "================================"
+    )
+
+
+def length_budget_section(
+    limit: int, measurements: "list[tuple[str, int]]"
+) -> str:
+    """Measured prompt lengths against the user length limit ("" when off).
+
+    Models cannot count characters themselves, so the exact measured lengths
+    are stated explicitly next to the user limit — that lets them reason
+    about size constraints in the mandatory rules instead of guessing.
+    """
+    try:
+        limit = int(limit or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        return ""
+    lines = ["=== LENGTH BUDGET (MEASURED) ==="]
+    for label, value in measurements:
+        lines.append(f"{label}: {value} chars.")
+    lines.append(f"Length limit set by the user: {limit} chars.")
+    lines.append("================================")
+    return "\n".join(lines)
+
+
 def stage1_user_message(
     mode: str,
     comment: str,
@@ -55,6 +105,7 @@ def stage1_user_message(
     prev_changelog: str,
     audit_report: str = "",
     rules: str = "",
+    length_limit: int = 0,
 ) -> str:
     parts = [f"MODE: {mode}", ""]
     parts.append("USER COMMENT:")
@@ -89,21 +140,25 @@ def stage1_user_message(
             (audit_report or "").strip(),
             "================================",
         ]
-    if (rules or "").strip():
-        parts += [
-            "",
-            "=== LOOP RULES (CONSTRAINTS FOR EVERY ITERATION) ===",
-            "The following standing rules apply to EVERY iteration of this "
-            "run. Respect them in your analysis and in the revised prompt "
-            "you produce (e.g. size limits, bans, invariants to preserve):",
-            (rules or "").strip(),
-            "================================",
-        ]
+    rules_section = mandatory_rules_section(rules)
+    if rules_section:
+        parts += ["", rules_section]
+    budget = length_budget_section(
+        length_limit,
+        [("Current system prompt length", len((current_prompt or "").strip()))],
+    )
+    if budget:
+        parts += ["", budget]
     return "\n".join(parts)
 
 
-def stage2_user_message(current_prompt: str, stage1_answer: str) -> str:
-    return (
+def stage2_user_message(
+    current_prompt: str,
+    stage1_answer: str,
+    rules: str = "",
+    length_limit: int = 0,
+) -> str:
+    base = (
         "=== CURRENT SYSTEM PROMPT ===\n"
         f"{(current_prompt or '').strip()}\n"
         "================================\n"
@@ -112,6 +167,25 @@ def stage2_user_message(current_prompt: str, stage1_answer: str) -> str:
         f"{(stage1_answer or '').strip()}\n"
         "================================"
     )
+    extras = [
+        s
+        for s in (
+            mandatory_rules_section(rules),
+            length_budget_section(
+                length_limit,
+                [
+                    ("Current system prompt length",
+                     len((current_prompt or "").strip())),
+                    ("Stage 1 proposal length (candidate + analysis)",
+                     len((stage1_answer or "").strip())),
+                ],
+            ),
+        )
+        if s
+    ]
+    if not extras:
+        return base
+    return base + "\n\n" + "\n\n".join(extras)
 
 
 def stage3_user_message(
@@ -121,6 +195,9 @@ def stage3_user_message(
     changelog: str,
     old_reasoning: Optional[str] = None,
     new_reasoning: Optional[str] = None,
+    rules: str = "",
+    length_limit: int = 0,
+    new_prompt_length: int = 0,
 ) -> str:
     parts = [
         "Original Target System Output:",
@@ -149,6 +226,15 @@ def stage3_user_message(
             (new_reasoning or "(not available)").strip(),
             "================================",
         ]
+    rules_section = mandatory_rules_section(rules)
+    if rules_section:
+        parts += ["", rules_section]
+    budget = length_budget_section(
+        length_limit,
+        [("Finalized (new) system prompt length", int(new_prompt_length or 0))],
+    )
+    if budget:
+        parts += ["", budget]
     return "\n".join(parts)
 
 

@@ -129,6 +129,14 @@ def main() -> int:
         if not wait_http(BASE + "/api/state"):
             print("  FAIL app did not start")
             return 1
+        # Normalize the runner state: a fresh app starts idle at iteration 1,
+        # and the reset also defends against a stale state if the port was
+        # somehow reused. (Config is handled below: the test always sets
+        # loop/length-limit fields explicitly, so the user's own config.json
+        # — loop may be enabled there — cannot leak into the checks.)
+        status, _ = req("POST", "/api/cycle/reset")
+        check("runner state reset to a clean slate",
+              status == 200, str(status))
         _, srv = req("GET", "/api/server")
         deadline = time.time() + 10
         while not srv.get("ok") and time.time() < deadline:
@@ -151,6 +159,14 @@ def main() -> int:
             "comment": "make the output shape clearer",
             "analyze_reasoning": True,
             "response_language": "russian",
+            # Explicitly off: the user's config.json may have the loop /
+            # length limit enabled, and those settings must not leak into
+            # the single-cycle and AUDIT checks below.
+            "loop_enabled": False,
+            "loop_cycles": 5,
+            "rules": "",
+            "length_limit_enabled": False,
+            "length_limit": 0,
             "improver": {"model": "mock-model", "max_tokens": 1024},
             "writer": {"model": "mock-model", "max_tokens": 1024},
             "generator": {"model": "mock-model", "max_tokens": 512},
@@ -275,7 +291,9 @@ def main() -> int:
         expected = ["changelog.md", "metadata.json", "new_prompt.txt",
                     "plan_new.txt", "plan_old.txt", "plan_new_reasoning.txt",
                     "plan_old_reasoning.txt", "report.md", "stage1_answer.md",
-                    "stage1_reasoning.txt", "stage2_answer.md"]
+                    "stage1_reasoning.txt", "stage2_answer.md",
+                    "stage1_message.md", "stage2_message.md",
+                    "stage3_message.md"]
         for f in expected:
             check(f"artifact {f}", f in item["files"], str(item["files"]))
         _, meta = req("GET", "/api/history/iteration_001/file/metadata.json")
@@ -411,9 +429,52 @@ def main() -> int:
         msg_rules = stage1_user_message("OPTIMIZE", "", "P", "", "",
                                         rules="RULE XYZ")
         check("stage1 message carries loop rules",
-              "RULE XYZ" in msg_rules and "LOOP RULES" in msg_rules)
+              "RULE XYZ" in msg_rules and "MANDATORY USER RULES" in msg_rules)
         check("stage1 message without rules has no rules section",
-              "LOOP RULES" not in msg_plain)
+              "MANDATORY USER RULES" not in msg_plain)
+
+        # ---- mandatory rules in stages 2/3 + length budget (1.5.1) ----
+        from core.messages import stage2_user_message, stage3_user_message
+        msg2 = stage2_user_message("CUR P", "S1 ANSWER",
+                                   rules="RULE XYZ", length_limit=40000)
+        check("stage2 message carries mandatory rules",
+              "RULE XYZ" in msg2 and "MANDATORY USER RULES" in msg2)
+        check("stage2 message carries the measured length budget",
+              "LENGTH BUDGET" in msg2
+              and "Current system prompt length: 5 chars" in msg2
+              and "Stage 1 proposal length (candidate + analysis): "
+                  "9 chars" in msg2
+              and "Length limit set by the user: 40000 chars" in msg2,
+              msg2)
+        msg2_plain = stage2_user_message("CUR P", "S1 ANSWER")
+        check("stage2 message without rules/limit is plain",
+              "MANDATORY USER RULES" not in msg2_plain
+              and "LENGTH BUDGET" not in msg2_plain)
+        msg3 = stage3_user_message("TC", "OLD OUT", "NEW OUT", "CL",
+                                   rules="RULE XYZ", length_limit=40000,
+                                   new_prompt_length=1234)
+        check("stage3 message carries mandatory rules + budget",
+              "RULE XYZ" in msg3 and "MANDATORY USER RULES" in msg3
+              and "Finalized (new) system prompt length: 1234 chars" in msg3
+              and "Length limit set by the user: 40000 chars" in msg3,
+              msg3)
+        msg3_plain = stage3_user_message("TC", "OLD OUT", "NEW OUT", "CL")
+        check("stage3 message without rules/limit is plain",
+              "MANDATORY USER RULES" not in msg3_plain
+              and "LENGTH BUDGET" not in msg3_plain)
+
+        # The limit is either off or a positive number of characters.
+        status, body = req("POST", "/api/config",
+                           {"length_limit_enabled": True, "length_limit": 0})
+        check("length limit enabled without value rejected (400)",
+              status == 400, str(status))
+        status, cfg = req("POST", "/api/config",
+                          {"length_limit_enabled": True, "length_limit": 40000})
+        check("length limit saved",
+              status == 200 and cfg.get("length_limit_enabled") is True
+              and cfg.get("length_limit") == 40000,
+              str({k: cfg.get(k)
+                   for k in ("length_limit_enabled", "length_limit")}))
 
         # Loop + AUDIT must be rejected up front.
         status, _ = req("POST", "/api/config",
@@ -468,8 +529,23 @@ def main() -> int:
         check("loop meta recorded",
               meta_obj.get("loop", {}).get("total") == 2
               and meta_obj.get("loop", {}).get("done") == 2
-              and meta_obj.get("rules") == "RULE XYZ",
-              str({k: meta_obj.get(k) for k in ("loop", "rules")}))
+              and meta_obj.get("rules") == "RULE XYZ"
+              and meta_obj.get("length_limit") == 40000,
+              str({k: meta_obj.get(k)
+                   for k in ("loop", "rules", "length_limit")}))
+        # The saved Stage 1 user message must carry the rules + budget —
+        # this is the exact text the specialist received (1.5.1).
+        _, sm1 = req(
+            "GET",
+            f"/api/history/iteration_{iter_before + 1:03d}/file/stage1_message.md",
+        )
+        sm1_text = sm1.get("content", "")
+        check("saved stage1 message carries rules + length budget",
+              "MANDATORY USER RULES" in sm1_text
+              and "RULE XYZ" in sm1_text
+              and "LENGTH BUDGET" in sm1_text
+              and "Length limit set by the user: 40000 chars" in sm1_text,
+              sm1_text[:200])
 
         # ---- stop inside a loop ----
         status, cfg = req("POST", "/api/config",
@@ -499,10 +575,12 @@ def main() -> int:
               str(st.get("loop_total")))
 
         status, cfg = req("POST", "/api/config",
-                          {"loop_enabled": False, "rules": ""})
+                          {"loop_enabled": False, "rules": "",
+                           "length_limit_enabled": False})
         check("loop disabled again",
               status == 200 and cfg.get("loop_enabled") is False
-              and cfg.get("rules") == "",
+              and cfg.get("rules") == ""
+              and cfg.get("length_limit_enabled") is False,
               str(cfg.get("loop_enabled")))
     finally:
         app.terminate()

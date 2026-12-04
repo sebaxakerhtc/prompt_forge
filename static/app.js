@@ -759,6 +759,8 @@ function fillConfig() {
   $("cfgLoopCycles").value = cfg.loop_cycles || 5;
   $("cfgRules").value = cfg.rules || "";
   $("loopRulesWrap").hidden = !$("cfgLoop").checked;
+  $("cfgLengthLimit").checked = !!cfg.length_limit_enabled;
+  $("cfgLengthLimitValue").value = cfg.length_limit || "";
   $("targetPath").value = cfg.target_file || "";
   for (const name of SLOTS) {
     const s = cfg[name];
@@ -786,6 +788,14 @@ function scheduleConfigSave() {
 async function saveConfigNow() {
   clearTimeout(saveTimer);
   if (!cfg) return;  // config not loaded yet — skip
+  // The length limit is either off or a positive number of characters:
+  // the server rejects enabled+missing value with 400, so pre-validate.
+  if ($("cfgLengthLimit").checked &&
+      !(parseFloat($("cfgLengthLimitValue").value) > 0)) {
+    toast("Length limit is enabled — enter a positive limit value (chars) " +
+      "or uncheck it.", "err");
+    return;
+  }
   const payload = {
     provider: currentProvider,
     mode: $("cfgMode").value,
@@ -798,6 +808,10 @@ async function saveConfigNow() {
     loop_enabled: $("cfgLoop").checked,
     loop_cycles: Math.max(1, Math.round(parseFloat($("cfgLoopCycles").value) || 5)),
     rules: $("cfgRules").value,
+    length_limit_enabled: $("cfgLengthLimit").checked,
+    length_limit: Math.max(
+      0, Math.round(parseFloat($("cfgLengthLimitValue").value) || 0)
+    ),
     improver: slotPayload("improver"),
     writer: slotPayload("writer"),
     generator: slotPayload("generator"),
@@ -1040,7 +1054,8 @@ function bindSimpleFields() {
     $("loopRulesWrap").hidden = !$("cfgLoop").checked;
     scheduleConfigSave();
   });
-  for (const id of ["cfgLoopCycles", "cfgRules"]) {
+  $("cfgLengthLimit").addEventListener("change", scheduleConfigSave);
+  for (const id of ["cfgLoopCycles", "cfgRules", "cfgLengthLimitValue"]) {
     $(id).addEventListener("input", scheduleConfigSave);
   }
   $("btnModels").onclick = refreshModels;

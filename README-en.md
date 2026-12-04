@@ -42,11 +42,19 @@ you save it.
 - **Loop** (Settings → Cycle → "Run loop automatically"): N back-to-back
   cycles — after each cycle the app continues into the next one on its own
   (the new prompt becomes current, report + change log are fed back). The
-  optional **Loop rules** field is injected into the Stage 1 message of EVERY
-  cycle (size limits, bans, invariants). The loop badge in the top bar shows
+  optional **Loop rules** field is injected into the Stage 1, 2 and 3
+  messages of EVERY cycle as `MANDATORY USER RULES` — hard task constraints
+  (size limits, bans, invariants) that all three specialists see and must
+  comply with. The loop badge in the top bar shows
   progress (`Loop 2/5`); Stop works both during a cycle and between cycles
   (a Stop between cycles finishes cleanly without starting the next one).
   Loop is not available in AUDIT mode.
+- **Limit prompt length** (Settings → Cycle → "Limit prompt length" +
+  "Limit (chars)"): an optional user limit in characters. When enabled, every
+  specialist (Stages 1–3) receives a `LENGTH BUDGET (MEASURED)` section with
+  the exact prompt lengths and the limit — the models cannot count
+  characters, so the numbers are measured and stated. Works in every mode,
+  loop on or off.
 - **Token-limit truncation**: if an answer hits the output token limit
   (`finish_reason: length` or `completion_tokens >= max_tokens`) the stage is
   flagged "truncated" (chip tooltip + warning banner + toast). A truncated

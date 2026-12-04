@@ -145,6 +145,21 @@
                     placeholder="e.g. keep the prompt under 40K chars; do not add examples — they lead to template output"></textarea>
         </label>
       </div>
+      <div class="loop-row">
+        <label class="checkline" style="margin-bottom: 0;">
+          <input type="checkbox" id="cfgLengthLimit" />
+          Limit prompt length
+        </label>
+        <label style="flex: 1;">Limit (chars)
+          <input type="number" id="cfgLengthLimitValue" min="1" step="1"
+                 value="" placeholder="e.g. 40000" />
+        </label>
+      </div>
+      <p class="hint">When enabled (a positive value is required), every
+        specialist (Stages 1&ndash;3) receives the measured prompt lengths and
+        this limit in a LENGTH BUDGET section, so the models can see the exact
+        numbers and keep the prompt inside the limit. Works in every mode,
+        loop on or off.</p>
     </section>
 
   </aside>
@@ -274,7 +289,7 @@
 </main>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=8"></script>
+<script src="/static/app.js?v=9"></script>
 </body>
 </html>
 

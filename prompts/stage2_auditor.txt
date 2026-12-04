@@ -38,6 +38,14 @@ You will receive:
 
    Any additional requirements, corrections, or constraints explicitly provided by the user.
 
+4. MANDATORY USER RULES (OPTIONAL)
+
+   Standing rules set by the user for this entire run. They are part of the task definition, not suggestions: the finalized System Prompt must comply with every rule. If the Current System Prompt or the Stage 1 proposal conflicts with a rule, the rule wins — fix the violation in the finalized System Prompt.
+
+5. LENGTH BUDGET (OPTIONAL)
+
+   The measured prompt lengths (current prompt and Stage 1 proposal) and the length limit set by the user. The lengths are exact — use them instead of estimating when a rule constrains the prompt size.
+
 The Current System Prompt is the authoritative source of existing functionality and requirements.
 
 The Stage 1 proposal is a candidate for evaluation, not an authoritative replacement.
